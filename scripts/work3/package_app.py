@@ -163,14 +163,26 @@ def main():
     # 1) strip every existing signature (TrollStore's ldid -s expands the blob)
     subprocess.run([sys.executable, str(ROOT / "scripts/strip_macho_signatures.py"), str(app)], check=True)
 
-    # 2) sign the bundle and every Mach-O with the platform entitlements
+    # 2) sign every Mach-O with the platform entitlements.
+    #    整包 `ldid -s` 只是顺手生成 _CodeSignature/CodeResources；包里只要
+    #    有一个 ldid 不认的 Mach-O（静态库/调试对象等），它就以
+    #    “Unsupported Mach-O type” 整体失败。设备真正需要的是每个 Mach-O
+    #    自身的签名，所以整包签名失败不再中止打包。
     ent = ROOT / "Dylix.entitlements"
-    subprocess.run([ldid, "-s", str(app)], check=True)
+    bundle_sign = subprocess.run([ldid, "-s", str(app)], capture_output=True, text=True)
+    if bundle_sign.returncode != 0:
+        print("warn: ldid -s 整包签名失败（继续逐文件签名）：%s" % (bundle_sign.stderr or bundle_sign.stdout).strip())
     targets = [q for q in sorted(app.rglob("*"))
                if q.is_file() and not q.is_symlink() and is_macho(q)]
     print("mach-o targets: %d" % len(targets), flush=True)
+    sign_failures = []
     for q in targets:
-        subprocess.run([ldid, "-S" + str(ent), str(q)], check=True)
+        r = subprocess.run([ldid, "-S" + str(ent), str(q)], capture_output=True, text=True)
+        if r.returncode != 0:
+            sign_failures.append(q)
+            print("!! ldid 签名失败：%s：%s" % (q.relative_to(app), (r.stderr or r.stdout).strip()))
+    if sign_failures:
+        print("warn: %d 个 Mach-O 签名失败（继续 ct_bypass）" % len(sign_failures))
 
     # 3) CoreTrust bypass
     fails = []
