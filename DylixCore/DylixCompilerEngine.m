@@ -336,6 +336,7 @@ static NSString *DXSelectSDK(NSArray<NSString *> *sdks, NSString *requested) {
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"theos-root/bin"]];
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"helpers"]];
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"theos-full/bin"]];
+    [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"ios-tools/usr/bin"]];
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"swift-toolchain/usr/bin"]];
     [pathDirs addObjectsFromArray:@[@"/usr/bin", @"/bin", @"/usr/sbin", @"/sbin"]];
     env[@"PATH"] = [pathDirs componentsJoinedByString:@":"];
