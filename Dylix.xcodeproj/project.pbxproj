@@ -5401,6 +5401,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.HuQing.Workbench;
 				INFOPLIST_KEY_CFBundleDisplayName = Workbench;
 				PRODUCT_NAME = Workbench;
+				PRODUCT_MODULE_NAME = Dylix;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/DylixApp-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
@@ -5507,6 +5508,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.HuQing.Workbench;
 				INFOPLIST_KEY_CFBundleDisplayName = Workbench;
 				PRODUCT_NAME = Workbench;
+				PRODUCT_MODULE_NAME = Dylix;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_OBJC_BRIDGING_HEADER = "$(SRCROOT)/DylixApp-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
