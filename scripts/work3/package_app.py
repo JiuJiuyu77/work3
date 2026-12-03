@@ -77,7 +77,9 @@ def purge(base):
     for path in sorted(base.rglob("*")):
         if path.is_symlink() or not path.is_file():
             continue
-        if path.suffix in (".o", ".d"):
+        # ldid -s / ldid -S 只认 MH_EXECUTE / MH_DYLIB / MH_BUNDLE：
+        # .o、.d、.a（!<arch> magic）会让整包签名报 Unsupported Mach-O type。
+        if path.suffix in (".o", ".d", ".a", ".bc", ".ll"):
             path.unlink()
             removed += 1
             continue
@@ -198,7 +200,8 @@ def main():
     out = args.output or str(ROOT / "build" / f"Workbench-{args.version}-build{args.build}-work3-unsigned.ipa")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
         for path in app.rglob("*"):
-            if path.is_file() and not path.is_symlink():
+            # 跟随符号链接，否则 clang++ / helpers/perl 之类的软链会从 IPA 里消失。
+            if path.is_file():
                 archive.write(path, pathlib.Path("Payload") / app.name / path.relative_to(app))
     size = os.path.getsize(out)
     print("IPA: %s (%.1f MB) in %.1fs" % (out, size / 1048576.0, time.time() - start))
