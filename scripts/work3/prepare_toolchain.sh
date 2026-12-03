@@ -32,13 +32,28 @@ chmod -R u+rwX "$TC" 2>/dev/null || true
 echo "===== iPhoneOS SDK ====="
 # SDK 必须放在 $THEOS/sdks：包内 theos-full 在设备上是只读的，
 # 运行时无法再往里复制，必须在 CI 里就位。
+# 压缩包顶层有的带 sdks/（17.0 / 26.5），有的是 SDK 根目录（16.5），
+# 统一解到临时目录再把 iPhoneOS*.sdk 平铺到 theos-full/sdks。
 mkdir -p "$TC/theos-full/sdks"
+extract_sdk() {
+  local archive="$1" tmp
+  tmp="$(mktemp -d /tmp/sdk-extract.XXXXXX)"
+  tar xzf "$archive" -C "$tmp"
+  local sdk
+  find "$tmp" -maxdepth 3 -type d -name 'iPhoneOS*.sdk' | while read -r sdk; do
+    local base
+    base="$(basename "$sdk")"
+    rm -rf "$TC/theos-full/sdks/$base"
+    mv "$sdk" "$TC/theos-full/sdks/$base"
+  done
+  rm -rf "$tmp"
+}
 for name in iPhoneOS17.0.sdk.tar.gz iPhoneOS26.5.sdk.tar.gz; do
   curl -L --retry 3 --retry-delay 5 -o "/tmp/$name" "$RT/$name"
-  tar xzf "/tmp/$name" -C "$TC/theos-full/sdks"
+  extract_sdk "/tmp/$name"
 done
 # 16.5 SDK 随仓库分发（30MB），保证离线至少有一份可用
-tar xzf "$ROOT/SDK16.5.tar.gz" -C "$TC/theos-full/sdks"
+extract_sdk "$ROOT/SDK16.5.tar.gz"
 
 echo "===== Swift 6.4.3（iOS 原生） ====="
 curl -L --retry 3 --retry-delay 5 -o /tmp/SwiftToolchain.tar.gz \

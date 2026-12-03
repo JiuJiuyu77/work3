@@ -179,8 +179,14 @@ def main():
     for q in targets:
         r = subprocess.run([ldid, "-S" + str(ent), str(q)], capture_output=True, text=True)
         if r.returncode != 0:
-            sign_failures.append(q)
-            print("!! ldid 签名失败：%s：%s" % (q.relative_to(app), (r.stderr or r.stdout).strip()))
+            # SDK usr/lib 里的 ld64 桩库（libLLVM/libllvm-*.dylib）是给链接器
+            # 看的 MH_OBJECT/存根，ldid 与 ct_bypass 都不认；它们不会被 dyld
+            # 加载，保留原样即可。
+            if "/sdks/" in str(q):
+                print("warn: SDK 存根跳过签名：%s" % q.relative_to(app))
+            else:
+                sign_failures.append(q)
+                print("!! ldid 签名失败：%s：%s" % (q.relative_to(app), (r.stderr or r.stdout).strip()))
     if sign_failures:
         print("warn: %d 个 Mach-O 签名失败（继续 ct_bypass）" % len(sign_failures))
 
@@ -189,6 +195,8 @@ def main():
     for i, q in enumerate(targets):
         result = subprocess.run([ctb, "-i", str(q), "-r"], capture_output=True, text=True)
         if result.returncode != 0:
+            if "/sdks/" in str(q):
+                continue
             fails.append(q)
             print("!! ct_bypass failed: %s" % q.relative_to(app))
         if (i + 1) % 200 == 0:
