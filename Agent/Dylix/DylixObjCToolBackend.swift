@@ -430,10 +430,10 @@ final class DylixObjCToolBackend: DylixToolBackend {
                 NSLocalizedDescriptionKey: "此二进制尚未附加到当前会话",
             ])
         }
-        let result = try await Task.detached(priority: .userInitiated) {
-            return try dylixCResult { TFAIBinaryExecute(binary, arguments, $0) }
+        let result: [AnyHashable: Any]? = try await Task.detached(priority: .userInitiated) { () throws -> [AnyHashable: Any]? in
+            try dylixCResult { TFAIBinaryExecute(binary, arguments, $0) }
         }.value
-        return try jsonString(of: result)
+        return try jsonString(of: result ?? [:])
     }
 
     func executeClassDump(name: String, arguments: [String: Any]) async throws -> String {
@@ -450,13 +450,13 @@ final class DylixObjCToolBackend: DylixToolBackend {
                 ])
             }
             let progress = Progress(totalUnitCount: 100)
-            let result = try await Task.detached(priority: .userInitiated) {
+            let result: [AnyHashable: Any]? = try await Task.detached(priority: .userInitiated) { () throws -> [AnyHashable: Any]? in
                 // TFAIClassDumpExecute(inputID, cancel, progress, &error)
                 // 是 C 函数：NSError ** 保留显式出参，不导入为 throws；
                 // progress block 为 (Double, String?)。
-                return try dylixCResult { TFAIClassDumpExecute(input, progress, { _, _ in }, $0) }
+                try dylixCResult { TFAIClassDumpExecute(input, progress, { _, _ in }, $0) }
             }.value
-            return try jsonString(of: result)
+            return try jsonString(of: result ?? [:])
         }
         guard let job = arguments["job_id"] as? String else {
             throw NSError(domain: "Dylix.ToolRouter", code: 15, userInfo: [
@@ -468,10 +468,10 @@ final class DylixObjCToolBackend: DylixToolBackend {
                 NSLocalizedDescriptionKey: "此头文件目录尚未由用户附加到当前会话",
             ])
         }
-        let result = try await Task.detached(priority: .userInitiated) {
-            return try dylixCResult { TFAIClassDumpRead(job, arguments, $0) }
+        let result: [AnyHashable: Any]? = try await Task.detached(priority: .userInitiated) { () throws -> [AnyHashable: Any]? in
+            try dylixCResult { TFAIClassDumpRead(job, arguments, $0) }
         }.value
-        return try jsonString(of: result)
+        return try jsonString(of: result ?? [:])
     }
 
     /// 已选 IPA 输入 / 头文件任务（toolContext ipaIDs / headerIDs），
@@ -568,10 +568,10 @@ final class DylixObjCToolBackend: DylixToolBackend {
     func executeAttachment(arguments: [String: Any]) async throws -> String {
         let references = TFAIToolValidReferences(
             attachmentReferencesProvider?() ?? [:])
-        let result = try await Task.detached(priority: .userInitiated) {
-            return try dylixCResult { TFAIReadAttachmentReferences(references ?? [:], arguments, $0) }
+        let result: [AnyHashable: Any]? = try await Task.detached(priority: .userInitiated) { () throws -> [AnyHashable: Any]? in
+            try dylixCResult { TFAIReadAttachmentReferences(references ?? [:], arguments, $0) }
         }.value
-        return try jsonString(of: result)
+        return try jsonString(of: result ?? [:])
     }
 
     func executeProjectBridge(name: String, arguments: [String: Any],

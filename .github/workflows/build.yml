@@ -67,6 +67,16 @@ jobs:
           test -x BundledToolchain/ollvm/bin/clang
           test -x BundledToolchain/swift-toolchain/usr/bin/swiftc
 
+      - name: 缓存工程依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/ish
+            build/classdump-device
+            build/git-device
+            Resources/alpine-rootfs-3.21.0.zip
+          key: work3-deps-v1-${{ hashFiles('scripts/*.py', 'scripts/prepare_dylix_rootfs.sh', 'scripts/work3/prepare_deps.sh') }}
+
       - name: 生成工程依赖（rootfs / iSH / libgit2 / classdump）
         env:
           DYLIX_LLD: ${{ env.DYLIX_LLD }}
