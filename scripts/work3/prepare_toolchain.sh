@@ -30,14 +30,15 @@ tar xzf /tmp/WorkbenchExtras.tar.gz -C "$TC"
 chmod -R u+rwX "$TC" 2>/dev/null || true
 
 echo "===== iPhoneOS SDK ====="
+# SDK 必须放在 $THEOS/sdks：包内 theos-full 在设备上是只读的，
+# 运行时无法再往里复制，必须在 CI 里就位。
+mkdir -p "$TC/theos-full/sdks"
 for name in iPhoneOS17.0.sdk.tar.gz iPhoneOS26.5.sdk.tar.gz; do
   curl -L --retry 3 --retry-delay 5 -o "/tmp/$name" "$RT/$name"
-  mkdir -p "$TC/sdks"
-  tar xzf "/tmp/$name" -C "$TC/sdks"
+  tar xzf "/tmp/$name" -C "$TC/theos-full/sdks"
 done
 # 16.5 SDK 随仓库分发（30MB），保证离线至少有一份可用
-mkdir -p "$TC/sdks"
-tar xzf "$ROOT/SDK16.5.tar.gz" -C "$TC/sdks"
+tar xzf "$ROOT/SDK16.5.tar.gz" -C "$TC/theos-full/sdks"
 
 echo "===== Swift 6.4.3（iOS 原生） ====="
 curl -L --retry 3 --retry-delay 5 -o /tmp/SwiftToolchain.tar.gz \

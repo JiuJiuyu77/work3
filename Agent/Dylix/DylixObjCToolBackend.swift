@@ -431,7 +431,7 @@ final class DylixObjCToolBackend: DylixToolBackend {
             ])
         }
         let result = try await Task.detached(priority: .userInitiated) {
-            try dylixCResult { TFAIBinaryExecute(binary, arguments, $0) }
+            return try dylixCResult { TFAIBinaryExecute(binary, arguments, $0) }
         }.value
         return try jsonString(of: result)
     }
@@ -454,7 +454,7 @@ final class DylixObjCToolBackend: DylixToolBackend {
                 // TFAIClassDumpExecute(inputID, cancel, progress, &error)
                 // 是 C 函数：NSError ** 保留显式出参，不导入为 throws；
                 // progress block 为 (Double, String?)。
-                try dylixCResult { TFAIClassDumpExecute(input, progress, { _, _ in }, $0) }
+                return try dylixCResult { TFAIClassDumpExecute(input, progress, { _, _ in }, $0) }
             }.value
             return try jsonString(of: result)
         }
@@ -469,7 +469,7 @@ final class DylixObjCToolBackend: DylixToolBackend {
             ])
         }
         let result = try await Task.detached(priority: .userInitiated) {
-            try dylixCResult { TFAIClassDumpRead(job, arguments, $0) }
+            return try dylixCResult { TFAIClassDumpRead(job, arguments, $0) }
         }.value
         return try jsonString(of: result)
     }
@@ -569,7 +569,7 @@ final class DylixObjCToolBackend: DylixToolBackend {
         let references = TFAIToolValidReferences(
             attachmentReferencesProvider?() ?? [:])
         let result = try await Task.detached(priority: .userInitiated) {
-            try dylixCResult { TFAIReadAttachmentReferences(references ?? [:], arguments, $0) }
+            return try dylixCResult { TFAIReadAttachmentReferences(references ?? [:], arguments, $0) }
         }.value
         return try jsonString(of: result)
     }

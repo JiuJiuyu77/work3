@@ -68,86 +68,104 @@ struct DylixPersonaListView: View {
         return "手动模式 · 尚未选择配置"
     }
 
+    private var stateSection: some View {
+        Section {
+            DylixPersonaStateCard(
+                statusText: statusText,
+                enabled: store.enabled,
+                onToggleEnabled: { store.setEnabled($0) },
+                onPreview: { showingPreview = true },
+                onManage: { showingManagement = true }
+            )
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
+        } footer: {
+            if let loadError = store.loadError {
+                Text(loadError)
+            } else {
+                Text("自动模式会标记当前全局模型的推荐项；项目覆盖模型在实际发送时重新匹配。点右侧圆形按钮可切换为手动选择。")
+            }
+        }
+    }
+
+    private var emptyPersonaCard: some View {
+        DylixPersonaCard(chosen: false) {
+            Text(query.isEmpty ? "还没有人设\n点击右上角 + 创建" : "没有匹配的人设\n换个关键词试试")
+                .font(DylixTheme.bodyFont)
+                .foregroundStyle(DylixTheme.secondaryText)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 36)
+        }
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
+    }
+
+    private var personaHeader: some View {
+        HStack {
+            Text("配置库")
+                .font(DylixTheme.headlineFont)
+                .foregroundStyle(DylixTheme.primaryText)
+                .textCase(nil)
+            Spacer()
+            Text("\(filtered.count) 项")
+                .font(DylixTheme.bodyFont)
+                .foregroundStyle(DylixTheme.secondaryText)
+                .textCase(nil)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    @ViewBuilder
+    private func personaRow(_ persona: DylixPersona) -> some View {
+        let selected = store.matchingMode != "auto" && store.activeID == persona.id
+        let active = store.enabled && effective?.id == persona.id
+        let recommended = false
+        DylixPersonaRowCard(persona: persona, selected: selected, active: active, recommended: recommended,
+                            onSelect: { select(persona, selected: selected) },
+                            onEdit: { editingPersona = persona })
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                Button(role: .destructive) { personaToDelete = persona } label: {
+                    Label("删除", systemImage: "trash")
+                }
+                Button { togglePin(persona) } label: {
+                    Label(persona.pinned ? "取消置顶" : "置顶",
+                          systemImage: persona.pinned ? "pin.slash" : "pin.fill")
+                }
+                .tint(.gray)
+            }
+            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                if persona.isBuiltin {
+                    Button { personaToReset = persona } label: {
+                        Label("恢复原文", systemImage: "arrow.counterclockwise")
+                    }
+                }
+            }
+    }
+
+    private var personaSection: some View {
+        Section {
+            if filtered.isEmpty {
+                emptyPersonaCard
+            } else {
+                ForEach(filtered) { persona in
+                    personaRow(persona)
+                }
+            }
+        } header: {
+            personaHeader
+        }
+    }
+
     var body: some View {
         List {
-            Section {
-                DylixPersonaStateCard(
-                    statusText: statusText,
-                    enabled: store.enabled,
-                    onToggleEnabled: { store.setEnabled($0) },
-                    onPreview: { showingPreview = true },
-                    onManage: { showingManagement = true }
-                )
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
-            } footer: {
-                if let loadError = store.loadError {
-                    Text(loadError)
-                } else {
-                    Text("自动模式会标记当前全局模型的推荐项；项目覆盖模型在实际发送时重新匹配。点右侧圆形按钮可切换为手动选择。")
-                }
-            }
-
-            Section {
-                if filtered.isEmpty {
-                    DylixPersonaCard(chosen: false) {
-                        Text(query.isEmpty ? "还没有人设\n点击右上角 + 创建" : "没有匹配的人设\n换个关键词试试")
-                            .font(DylixTheme.bodyFont)
-                            .foregroundStyle(DylixTheme.secondaryText)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 36)
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
-                } else {
-                    ForEach(filtered) { persona in
-                        let selected = store.matchingMode != "auto" && store.activeID == persona.id
-                        let active = store.enabled && effective?.id == persona.id
-                        // 推荐需要当前全局模型；本列表页没有模型上下文，因此不标记
-                        // 推荐项（原版在 cellForRow 里用 connection[@"model"] 计算）。
-                        let recommended = false
-                        DylixPersonaRowCard(persona: persona, selected: selected, active: active, recommended: recommended,
-                                            onSelect: { select(persona, selected: selected) },
-                                            onEdit: { editingPersona = persona })
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) { personaToDelete = persona } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                                Button { togglePin(persona) } label: {
-                                    Label(persona.pinned ? "取消置顶" : "置顶",
-                                          systemImage: persona.pinned ? "pin.slash" : "pin.fill")
-                                }
-                                .tint(.gray)
-                            }
-                            .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                                if persona.isBuiltin {
-                                    Button { personaToReset = persona } label: {
-                                        Label("恢复原文", systemImage: "arrow.counterclockwise")
-                                    }
-                                }
-                            }
-                    }
-                }
-            } header: {
-                HStack {
-                    Text("配置库")
-                        .font(DylixTheme.headlineFont)
-                        .foregroundStyle(DylixTheme.primaryText)
-                        .textCase(nil)
-                    Spacer()
-                    Text("\(filtered.count) 项")
-                        .font(DylixTheme.bodyFont)
-                        .foregroundStyle(DylixTheme.secondaryText)
-                        .textCase(nil)
-                }
-                .padding(.horizontal, 2)
-            }
+            stateSection
+            personaSection
         }
         .listStyle(.grouped)
         .scrollContentBackground(.hidden)
