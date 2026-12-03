@@ -7,6 +7,11 @@
 #import <mach-o/nlist.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <dlfcn.h>
+#import <spawn.h>
+#import <sys/wait.h>
+#import <unistd.h>
+#import <fcntl.h>
+#import <errno.h>
 #import <TargetConditionals.h>
 static NSError *Err(NSString *s){return [NSError errorWithDomain:@"TweakForge.Binary" code:1 userInfo:@{NSLocalizedDescriptionKey:s}];}
 static id Fail(NSError **e,NSString *s){if(e)*e=Err(s);return nil;}
@@ -26,6 +31,44 @@ static NSString *Hex(uint64_t n){return [NSString stringWithFormat:@"0x%llx",(un
 static BOOL Intersects(uint64_t a,uint64_t n,NSArray *crypt);
 static NSDictionary *Branch(uint32_t w,uint64_t pc);
 static double Entropy(NSData *data,NSUInteger offset,NSUInteger length){NSUInteger counts[256]={0};if(!length||offset>data.length||length>data.length-offset)return 0;const uint8_t *p=data.bytes+offset;for(NSUInteger i=0;i<length;i++)counts[p[i]]++;double e=0;for(NSUInteger i=0;i<256;i++)if(counts[i]){double q=(double)counts[i]/length;e-=q*log2(q);}return e;}
+
+// work3：反汇编也走子进程工具链（llvm-mc），不再 dlopen 进程内 libLLVM。
+static NSString *TFToolchainRoot(void){
+ NSMutableArray<NSString *> *candidates=[NSMutableArray arrayWithObject:[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Toolchain"]];
+ NSString *docs=NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES).firstObject;
+ if(docs.length){[candidates addObject:[docs stringByAppendingPathComponent:@"Dylix/Toolchain"]];[candidates addObject:[docs stringByAppendingPathComponent:@"Workbench/Toolchain"]];}
+ for(NSString *root in candidates)if([NSFileManager.defaultManager fileExistsAtPath:[root stringByAppendingPathComponent:@"theos-full/makefiles/common.mk"]])return root;
+ return nil;
+}
+static NSArray<NSString *> *TFLLVMMCDisassemble(NSData *bytes,NSError **error){
+ NSString *tc=TFToolchainRoot();
+ if(!tc){if(error)*error=[NSError errorWithDomain:@"Dylix.Tools" code:1 userInfo:@{NSLocalizedDescriptionKey:@"工具链未安装（Toolchain/theos-full 缺失）"}];return nil;}
+ NSArray *rel=@[@"theos-root/usr/lib/llvm-16/bin/llvm-mc",@"ollvm/bin/llvm-mc",@"theos-root/usr/bin/llvm-mc",@"swift-toolchain/usr/bin/llvm-mc"];
+ NSString *mc=nil;for(NSString *r in rel){NSString *p=[tc stringByAppendingPathComponent:r];if([NSFileManager.defaultManager isExecutableFileAtPath:p]){mc=p;break;}}
+ if(!mc){if(error)*error=[NSError errorWithDomain:@"Dylix.Tools" code:2 userInfo:@{NSLocalizedDescriptionKey:@"工具链里没有 llvm-mc，无法反汇编"}];return nil;}
+ NSMutableString *hex=[NSMutableString string];const uint8_t *p=bytes.bytes;
+ for(NSUInteger i=0;i+4<=bytes.length;i+=4)[hex appendFormat:@"0x%02x 0x%02x 0x%02x 0x%02x\n",p[i],p[i+1],p[i+2],p[i+3]];
+ NSString *tmp=[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"dylix-disasm-%@.hex",NSUUID.UUID.UUIDString]];
+ if(![hex writeToFile:tmp atomically:YES encoding:NSUTF8StringEncoding error:error])return nil;
+ int fds[2];if(pipe(fds)!=0){if(error)*error=[NSError errorWithDomain:@"Dylix.Tools" code:3 userInfo:@{NSLocalizedDescriptionKey:@"无法创建反汇编管道"}];[[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];return nil;}
+ posix_spawn_file_actions_t actions;posix_spawn_file_actions_init(&actions);
+ posix_spawn_file_actions_addopen(&actions,STDIN_FILENO,"/dev/null",O_RDONLY,0);
+ posix_spawn_file_actions_adddup2(&actions,fds[1],STDOUT_FILENO);
+ posix_spawn_file_actions_adddup2(&actions,fds[1],STDERR_FILENO);
+ char *argv[]={(char *)mc.fileSystemRepresentation,"-disassemble","-triple=arm64-apple-ios",(char *)tmp.fileSystemRepresentation,NULL};
+ extern char **environ;pid_t pid=0;int spawnStatus=posix_spawn(&pid,mc.fileSystemRepresentation,&actions,NULL,argv,environ);
+ posix_spawn_file_actions_destroy(&actions);close(fds[1]);
+ if(spawnStatus!=0){close(fds[0]);[[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];if(error)*error=[NSError errorWithDomain:@"Dylix.Tools" code:spawnStatus userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"无法启动 llvm-mc（%d）",spawnStatus]}];return nil;}
+ NSMutableData *out=[NSMutableData data];char buf[4096];ssize_t n;
+ while((n=read(fds[0],buf,sizeof(buf)))>0)[out appendBytes:buf length:(NSUInteger)n];
+ close(fds[0]);int st=0;while(waitpid(pid,&st,0)==-1&&errno==EINTR){}
+ [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+ NSString *text=[[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding]?:@"";
+ NSMutableArray *lines=[NSMutableArray array];
+ for(NSString *raw in [text componentsSeparatedByString:@"\n"]){NSString *line=[raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];if(!line.length)continue;if([line hasPrefix:@"."])continue;if([line containsString:@"error:"])continue;[lines addObject:line];}
+ return lines;
+}
+
 static NSDictionary *ObfuscationScan(NSData *data,NSArray *sections,NSArray *crypt){
  NSMutableArray *findings=[NSMutableArray new];NSUInteger conditional=0,indirect=0,returns=0,instructions=0;
  for(NSDictionary *sec in sections)if([sec[@"executable"] boolValue]&&!Intersects([sec[@"offset"] unsignedLongLongValue],[sec[@"size"] unsignedLongLongValue],crypt)){NSUInteger off=[sec[@"offset"] unsignedIntegerValue],size=MIN((NSUInteger)[sec[@"size"] unsignedLongLongValue],4*1024*1024);if(!Range(data.length,off,size))continue;for(NSUInteger i=0;i+4<=size;i+=4){uint32_t w;memcpy(&w,(const uint8_t *)data.bytes+off+i,4);NSDictionary *b=Branch(w,[sec[@"address"] unsignedLongLongValue]+i);instructions++;if([b[@"conditional"] boolValue])conditional++;NSString *kind=b[@"branchKind"];if([kind hasPrefix:@"indirect"])indirect++;if([kind isEqual:@"return"])returns++;}}
@@ -38,17 +81,6 @@ static NSDictionary *ObfuscationScan(NSData *data,NSArray *sections,NSArray *cry
 static NSString *CStr(NSData *d,NSUInteger off,NSUInteger end){if(off>=end||end>d.length)return @"";const char *s=(const char *)d.bytes+off;NSUInteger n=strnlen(s,MIN(end-off,4096));if(n>=MIN(end-off,4096))return @"";return [[NSString alloc]initWithBytes:s length:n encoding:NSUTF8StringEncoding]?:@"";}
 static BOOL Intersects(uint64_t a,uint64_t n,NSArray *crypt){for(NSDictionary *c in crypt){uint64_t b=[c[@"offset"] unsignedLongLongValue],m=[c[@"size"] unsignedLongLongValue];if(n&&m&&a<b+m&&b<a+n)return YES;}return NO;}
 static NSData *Slice(NSData *d,NSUInteger wanted,NSError **e){if(d.length<4)return Fail(e,@"Mach-O 头过短");uint32_t magic;memcpy(&magic,d.bytes,4);if(magic==MH_MAGIC_64){if(wanted)return Fail(e,@"切片编号超出范围");return d;}BOOL fat64=magic==FAT_CIGAM_64;if(magic!=FAT_CIGAM&&!fat64)return Fail(e,@"支持 little-endian Mach-O 64 与 big-endian FAT/FAT64 容器");if(d.length<8)return Fail(e,@"FAT 头损坏");uint32_t count;memcpy(&count,(const char *)d.bytes+4,4);count=__builtin_bswap32(count);NSUInteger stride=fat64?32:20;if(!count||count>32||wanted>=count||!Range(d.length,8,(uint64_t)stride*count))return Fail(e,@"FAT 切片表损坏或切片编号无效");uint64_t off=0,size=0;const char *p=(const char *)d.bytes+8+wanted*stride;if(fat64){memcpy(&off,p+8,8);memcpy(&size,p+16,8);off=__builtin_bswap64(off);size=__builtin_bswap64(size);}else{uint32_t a,b;memcpy(&a,p+8,4);memcpy(&b,p+12,4);off=__builtin_bswap32(a);size=__builtin_bswap32(b);}if(off<8+stride*count||!Range(d.length,off,size)||size<32)return Fail(e,@"FAT 切片范围无效");NSData *s=[d subdataWithRange:NSMakeRange(off,size)];uint32_t m;memcpy(&m,s.bytes,4);if(m!=MH_MAGIC_64)return Fail(e,@"切片不是受支持的 Mach-O 64（静态归档不作为动态库解析）");return s;}
-// Uses the already embedded LLVM14 C API. No executable subprocess or JIT.
-static void *CreateDisasm(void){static void *library;static dispatch_once_t once;dispatch_once(&once,^{
-#if TARGET_OS_OSX
- library=dlopen("/Applications/Xcode-16.2.0.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/libLTO.dylib",RTLD_NOW|RTLD_LOCAL);
- void(*init)(void)=library?dlsym(library,"lto_initialize_disassembler"):NULL;if(init)init();
-#else
- library=dlopen([[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/libLLVM.framework/libLLVM"] fileSystemRepresentation],RTLD_NOW|RTLD_LOCAL);
- for(NSString *s in @[@"LLVMInitializeAArch64TargetInfo",@"LLVMInitializeAArch64Target",@"LLVMInitializeAArch64TargetMC",@"LLVMInitializeAArch64Disassembler"]){void(*f)(void)=library?dlsym(library,s.UTF8String):NULL;if(f)f();}
-#endif
- });return library;}
-
 // ARM64 control-flow facts; never infer source code or indirect call targets.
 static NSDictionary *Branch(uint32_t w,uint64_t pc){
  int64_t disp=0;NSString *kind=nil;BOOL conditional=NO,fall=YES;
@@ -122,8 +154,8 @@ NSDictionary *TFAIBinaryParse(NSData *data,NSDictionary *args,NSError **error){i
  if([action isEqual:@"symbols"]){if(!Range(d.length,syms.symoff,(uint64_t)syms.nsyms*16)||!Range(d.length,syms.stroff,syms.strsize)||syms.nsyms>2000000)return Fail(error,@"符号表范围或数量无效");if(Intersects(syms.symoff,(uint64_t)syms.nsyms*16,crypt)||Intersects(syms.stroff,syms.strsize,crypt))return Fail(error,@"符号表位于加密范围，需提供可读取副本");for(uint32_t i=0;i<syms.nsyms;i++){struct nlist_64 n;memcpy(&n,(const char *)d.bytes+syms.symoff+i*16,16);if(n.n_un.n_strx>=syms.strsize)continue;NSString *s=CStr(d,syms.stroff+n.n_un.n_strx,syms.stroff+syms.strsize);if(!s.length||(query.length&&[s rangeOfString:query options:NSCaseInsensitiveSearch].location==NSNotFound))continue;if(matches++<offset)continue;if(items.count>=limit){more=YES;break;}[items addObject:@{@"name":s,@"address":Hex(n.n_value),@"type":((n.n_type&N_TYPE)==N_UNDF?@"undefined":@"defined"),@"external":@((n.n_type&N_EXT)!=0)}];}}
  else if([action isEqual:@"strings"]){for(NSDictionary *sec in sections){if([sec[@"zeroFill"] boolValue]||[sec[@"executable"] boolValue])continue;NSUInteger at=[sec[@"offset"] unsignedIntegerValue],finish=at+[sec[@"size"] unsignedIntegerValue],start=at;while(at<=finish){uint8_t ch=at<finish?((uint8_t *)d.bytes)[at]:0;BOOL printable=ch>=32&&ch<=126;if(printable){at++;continue;}NSUInteger len=at-start;if(len>=4&&!Intersects(start,len,crypt)){NSString *s=[[NSString alloc]initWithBytes:(const char *)d.bytes+start length:MIN(len,512) encoding:NSUTF8StringEncoding];if(!query.length||[s rangeOfString:query options:NSCaseInsensitiveSearch].location!=NSNotFound){if(matches++>=offset){if(items.count>=limit){more=YES;break;}[items addObject:@{@"text":s?:@"",@"fileOffset":@(start),@"address":Hex([sec[@"address"] unsignedLongLongValue]+start-[sec[@"offset"] unsignedLongLongValue]),@"section":sec[@"name"],@"truncated":@(len>512)}];}}}at++;start=at;}if(more)break;}}
  else {if(h.cputype!=CPU_TYPE_ARM64)return Fail(error,@"反汇编仅支持 ARM64 / arm64e");uint64_t address=0;id raw=args[@"address"];if(raw){if(![raw isKindOfClass:NSString.class]||![raw length]||[raw length]>18)return Fail(error,@"地址请使用十六进制字符串");NSScanner *scan=[NSScanner scannerWithString:raw];if(![scan scanHexLongLong:&address]||!scan.isAtEnd)return Fail(error,@"地址格式无效");}NSDictionary *sec=nil;for(NSDictionary *s in sections)if([s[@"executable"] boolValue]&&(!raw||(address>=[s[@"address"] unsignedLongLongValue]&&address-[s[@"address"] unsignedLongLongValue]<[s[@"size"] unsignedLongLongValue]))){sec=s;break;}if(!sec)return Fail(error,@"没有可反汇编的指令节或地址不在指令节内");if(!raw)address=[sec[@"address"] unsignedLongLongValue];uint64_t delta=address-[sec[@"address"] unsignedLongLongValue];if((delta%4)||offset>([sec[@"size"] unsignedLongLongValue]-delta)/4)return Fail(error,@"地址/分页超出指令边界");uint64_t at=[sec[@"offset"] unsignedLongLongValue]+delta+offset*4,finish=[sec[@"offset"] unsignedLongLongValue]+[sec[@"size"] unsignedLongLongValue];address+=offset*4;NSUInteger steps=0,maxSteps=[action isEqual:@"branches"]?MIN((uint64_t)4096,(finish-at)/4):limit;
- void *lib=CreateDisasm();void *(*create)(const char*,void*,int,void*,void*)=lib?dlsym(lib,"LLVMCreateDisasm"):NULL;size_t(*instruction)(void*,uint8_t*,uint64_t,uint64_t,char*,size_t)=lib?dlsym(lib,"LLVMDisasmInstruction"):NULL;void(*dispose)(void*)=lib?dlsym(lib,"LLVMDisasmDispose"):NULL;void *dc=create?create("arm64-apple-ios",NULL,0,NULL,NULL):NULL;if(!dc||!instruction||!dispose){if(dc&&dispose)dispose(dc);return Fail(error,@"内嵌 LLVM 反汇编引擎未加载");}
- while(at+4<=finish&&steps<maxSteps){if(Intersects(at,4,crypt)){dispose(dc);return Fail(error,@"所选指令范围已加密，请提供已解密副本");}uint32_t word;memcpy(&word,(const char *)d.bytes+at,4);char out[512]={0};size_t size=instruction(dc,(uint8_t *)d.bytes+at,4,address,out,sizeof(out));NSMutableDictionary *row=[@{@"address":Hex(address),@"fileOffset":@(at),@"instruction":size?[@(out) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]:[NSString stringWithFormat:@".word 0x%08x",word]} mutableCopy];NSDictionary *branch=Branch(word,address);if(branch)[row addEntriesFromDictionary:branch];if([action isEqual:@"disassemble"]||row[@"branchKind"]){[items addObject:row];if(items.count>=limit){at+=4;steps++;break;}}at+=4;address+=4;steps++;}dispose(dc);more=at+4<=finish;return @{@"items":items,@"next_offset":more?@(offset+steps):(id)NSNull.null,@"hasMore":@(more),@"engine":@"LLVM MC",@"note":@"branches 报告 ARM64 直接/条件分支、返回与间接跳转类别；不解析间接目标。functions/cfg/xrefs 提供入口与候选控制流证据。"};}
+ NSUInteger windowWords=(NSUInteger)MIN((uint64_t)maxSteps,(finish-at)/4);NSError *disasmError=nil;NSArray<NSString *> *instructions=windowWords?TFLLVMMCDisassemble([d subdataWithRange:NSMakeRange(at,windowWords*4)],&disasmError):@[];if(!instructions&&disasmError)return Fail(error,disasmError.localizedDescription);
+ while(at+4<=finish&&steps<maxSteps){if(Intersects(at,4,crypt))return Fail(error,@"所选指令范围已加密，请提供已解密副本");uint32_t word;memcpy(&word,(const char *)d.bytes+at,4);NSString *text=steps<instructions.count?instructions[steps]:[NSString stringWithFormat:@".word 0x%08x",word];NSMutableDictionary *row=[@{@"address":Hex(address),@"fileOffset":@(at),@"instruction":text} mutableCopy];NSDictionary *branch=Branch(word,address);if(branch)[row addEntriesFromDictionary:branch];if([action isEqual:@"disassemble"]||row[@"branchKind"]){[items addObject:row];if(items.count>=limit){at+=4;steps++;break;}}at+=4;address+=4;steps++;}more=at+4<=finish;return @{@"items":items,@"next_offset":more?@(offset+steps):(id)NSNull.null,@"hasMore":@(more),@"engine":@"llvm-mc（子进程）",@"note":@"branches 报告 ARM64 直接/条件分支、返回与间接跳转类别；不解析间接目标。functions/cfg/xrefs 提供入口与候选控制流证据。"};}
  return @{@"items":items,@"next_offset":more?@(offset+items.count):(id)NSNull.null,@"hasMore":@(more),@"note":@"有界只读结果；已裁剪符号可能缺失；字符串扫描限可打印 ASCII。"};
 }
 NSDictionary *TFAIBinaryStage(NSData *data,NSString *name,NSError **error){if(!TFAIBinaryParse(data,@{@"action":@"overview"},error))return nil;NSString *identifier=NSUUID.UUID.UUIDString,*dir=[Root() stringByAppendingPathComponent:identifier];NSFileManager *fm=NSFileManager.defaultManager;if(![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:error])return nil;NSDictionary *meta=@{@"sha256":Digest(data),@"name":name.lastPathComponent};if(![data writeToFile:[dir stringByAppendingPathComponent:@"input.dylib"] options:NSDataWritingAtomic error:error]||![[NSJSONSerialization dataWithJSONObject:meta options:0 error:nil] writeToFile:[dir stringByAppendingPathComponent:@"metadata.json"] options:NSDataWritingAtomic error:error]){[fm removeItemAtPath:dir error:nil];return nil;}return @{@"binaryInputID":identifier,@"name":name.lastPathComponent};}

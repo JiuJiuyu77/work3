@@ -3864,7 +3864,6 @@
 				E51000020 /* Frameworks */,
 				E51000042 /* Resources */,
 				AA26BD2D2F2E659300AECF2D /* Copy Alpine Rootfs */,
-				F4A340000000000000000030 /* Embed Dylix Compiler Frameworks */,
 				AAF00F032F50A00000049557 /* Embed Frameworks */,
 				E5E000060 /* Embed Foundation Extensions */,
 				E54000AE0 /* Strip Third-Party VAD Framework Symbols */,
@@ -4124,16 +4123,6 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
-		F4A340000000000000000030 /* Embed Dylix Compiler Frameworks */ = {
-			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
-			buildActionMask = 2147483647;
-			files = ();
-			name = "Embed Dylix Compiler Frameworks";
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/bash;
-			shellScript = "/bin/bash \"${SRCROOT}/scripts/mac/embed-compiler-frameworks.sh\"\n";
-		};
 		AC0000200 /* Generate Provider Customization */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
