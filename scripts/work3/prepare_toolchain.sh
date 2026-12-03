@@ -26,6 +26,8 @@ echo "===== OLLVM / 逆向工具 ====="
 curl -L --retry 3 --retry-delay 5 -o /tmp/WorkbenchExtras.tar.gz \
   "$RT/WorkbenchExtras.tar.gz"
 tar xzf /tmp/WorkbenchExtras.tar.gz -C "$TC"
+# 运行时 tar 里有 0555 目录：先恢复可写，后面才能替换 makefiles
+chmod -R u+rwX "$TC" 2>/dev/null || true
 
 echo "===== iPhoneOS SDK ====="
 for name in iPhoneOS17.0.sdk.tar.gz iPhoneOS26.5.sdk.tar.gz; do
