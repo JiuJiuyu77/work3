@@ -27,6 +27,7 @@
 #import <string.h>
 #import <stdlib.h>
 #import <stdarg.h>
+#import <stdio.h>
 
 extern char **environ;
 
@@ -307,6 +308,15 @@ static NSString *DXSelectSDK(NSArray<NSString *> *sdks, NSString *requested) {
 
 @interface DylixCompilerEngine ()
 @property (nonatomic, strong) NSMutableString *liveTail;
+- (void)progress:(NSString *)label fraction:(double)fraction;
+- (void)finishWithReport:(NSDictionary *)report;
+- (void)completeBuild:(NSDictionary *)report
+                   log:(FILE *)log
+              buildDir:(NSString *)buildDir
+             startedAt:(NSTimeInterval)startedAt
+         startedUptime:(NSTimeInterval)startedUptime
+                 error:(NSError *)error
+                  tail:(NSString *)tail;
 @end
 
 @implementation DylixCompilerEngine
