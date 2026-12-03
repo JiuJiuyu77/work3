@@ -1,0 +1,835 @@
+// DylixCompilerEngine.m — subprocess Theos build engine for work3.
+//
+// Replaces Dylix's in-process LLVM-14 compiler with a real child process:
+// a bundled Theos runtime (makefiles + make + ldid + dpkg-deb), OLLVM clang,
+// an optional iOS-native Swift toolchain and iPhoneOS SDKs are invoked through
+// posix_spawn. Nothing here dlopen()s clang/libLLVM for compilation; the only
+// in-process LLVM left in the app is the read-only disassembler owned by
+// TFAIBinary, which is unrelated to building.
+//
+// Public surface is unchanged: TMCBuildIsRunning(), the two project helpers,
+// and the DylixCompilerEngine properties/callbacks the Swift wrapper uses.
+
+#import "DylixCompilerEngine.h"
+#import "DylixCompilerDependencies.h"
+#import "OutputNaming.h"
+#import "DebPackage.h"
+#import "DylibSignature.h"
+#import "PackageLinking.h"
+
+#import <spawn.h>
+#import <sys/wait.h>
+#import <sys/select.h>
+#import <signal.h>
+#import <unistd.h>
+#import <fcntl.h>
+#import <errno.h>
+#import <string.h>
+#import <stdlib.h>
+#import <stdarg.h>
+
+extern char **environ;
+
+#pragma mark - 全局构建状态
+
+static BOOL TMCBuildRunning = NO;
+BOOL TMCBuildIsRunning(void) { return TMCBuildRunning; }
+
+#pragma mark - 工程解析（与旧引擎完全一致）
+
+static NSString *DXProjectPath(NSString *root, NSString *relative) {
+    if (![relative isKindOfClass:NSString.class] || relative.isAbsolutePath) return nil;
+    NSString *base = root.stringByStandardizingPath;
+    NSString *path = [root stringByAppendingPathComponent:relative].stringByStandardizingPath;
+    return [path hasPrefix:[base stringByAppendingString:@"/"]] ? path : nil;
+}
+
+NSDictionary *DylixCompilerProjectConfig(NSString *root) {
+    NSData *data = [NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:@"MobileCompiler.json"]];
+    id value = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    return [value isKindOfClass:NSDictionary.class] ? value : @{};
+}
+
+NSArray<NSString *> *DylixCompilerSourcePaths(NSString *root) {
+    NSDictionary *config = DylixCompilerProjectConfig(root);
+    NSMutableArray *paths = [NSMutableArray array];
+    NSArray *names = [config[@"sources"] isKindOfClass:NSArray.class]
+        ? config[@"sources"]
+        : [[NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *name in names) {
+        NSString *path = DXProjectPath(root, name);
+        if (!path || ![@[@"x", @"xm", @"m", @"mm", @"c", @"cpp", @"swift"] containsObject:path.pathExtension.lowercaseString]) continue;
+        BOOL directory = NO;
+        if ([NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory] && !directory) [paths addObject:path];
+    }
+    return paths;
+}
+
+#pragma mark - 日志
+
+static void DXLog(FILE *log, NSString *format, ...) {
+    if (!log) return;
+    va_list args;
+    va_start(args, format);
+    NSString *text = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    const char *utf8 = text.UTF8String;
+    if (utf8) fputs(utf8, log);
+    fflush(log);
+}
+
+static void DXLogLine(FILE *log, NSString *line) {
+    if (!log) return;
+    fputs(line.UTF8String ?: "", log);
+    fputc('\n', log);
+    fflush(log);
+}
+
+#pragma mark - 子进程执行（posix_spawn，逐行读、可取消）
+
+/// 运行一个可执行文件并把 stdout/stderr 合并写进 log。
+/// isCancelled 每 0.2 秒轮询一次，命中后先 SIGTERM，2 秒后 SIGKILL。
+/// 返回 waitpid 的退出码；启动失败返回 -1 并给出 launchError。
+static int DXRunProcess(NSString *executable,
+                        NSArray<NSString *> *arguments,
+                        NSDictionary<NSString *, NSString *> *environment,
+                        NSString *workingDirectory,
+                        FILE *log,
+                        BOOL (^isCancelled)(void),
+                        NSMutableString *tail,
+                        NSError **launchError) {
+    if (launchError) *launchError = nil;
+    if (!executable.length || ![[NSFileManager defaultManager] isExecutableFileAtPath:executable]) {
+        if (launchError) *launchError = [NSError errorWithDomain:@"Dylix.Build" code:127 userInfo:@{NSLocalizedDescriptionKey:
+            [NSString stringWithFormat:@"找不到可执行的工具：%@", executable ?: @"(nil)"]}];
+        return -1;
+    }
+
+    // argv
+    NSMutableArray<NSString *> *all = [NSMutableArray arrayWithObject:executable];
+    [all addObjectsFromArray:arguments ?: @[]];
+    char **argv = calloc(all.count + 1, sizeof(char *));
+    for (NSUInteger i = 0; i < all.count; i++) argv[i] = strdup(all[i].UTF8String ?: "");
+    argv[all.count] = NULL;
+
+    // envp：以传入字典为准（调用方已含完整系统环境）
+    NSDictionary *env = environment ?: @{};
+    char **envp = calloc(env.count + 1, sizeof(char *));
+    NSUInteger e = 0;
+    for (NSString *key in env) {
+        NSString *value = env[key];
+        if (![key isKindOfClass:NSString.class] || ![value isKindOfClass:NSString.class]) continue;
+        NSString *pair = [NSString stringWithFormat:@"%@=%@", key, value];
+        envp[e++] = strdup(pair.UTF8String ?: "");
+    }
+    envp[e] = NULL;
+
+    int fds[2];
+    if (pipe(fds) != 0) {
+        if (launchError) *launchError = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{NSLocalizedDescriptionKey: @"无法创建子进程管道"}];
+        for (NSUInteger i = 0; i < all.count; i++) free(argv[i]);
+        for (NSUInteger i = 0; i < e; i++) free(envp[i]);
+        free(argv); free(envp);
+        return -1;
+    }
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+
+    pid_t pid = 0;
+    int spawnStatus = posix_spawn(&pid, executable.fileSystemRepresentation, &actions, NULL, argv, envp);
+    posix_spawn_file_actions_destroy(&actions);
+    close(fds[1]);
+    for (NSUInteger i = 0; i < all.count; i++) free(argv[i]);
+    for (NSUInteger i = 0; i < e; i++) free(envp[i]);
+    free(argv); free(envp);
+
+    if (spawnStatus != 0) {
+        close(fds[0]);
+        if (launchError) *launchError = [NSError errorWithDomain:NSPOSIXErrorDomain code:spawnStatus
+            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"无法启动 %@（posix_spawn %d：%@）",
+                executable.lastPathComponent, spawnStatus, strerror(spawnStatus)]}];
+        return -1;
+    }
+
+    BOOL signalled = NO;
+    NSDate *termAt = nil;
+    char buffer[4096];
+    NSMutableString *lineBuffer = [NSMutableString string];
+    while (1) {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(fds[0], &set);
+        struct timeval timeout = {0, 200000}; // 0.2s
+        int ready = select(fds[0] + 1, &set, NULL, NULL, &timeout);
+        if (ready > 0) {
+            ssize_t n = read(fds[0], buffer, sizeof(buffer));
+            if (n <= 0) break;
+            NSData *data = [NSData dataWithBytes:buffer length:(NSUInteger)n];
+            NSString *chunk = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            if (!chunk) chunk = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+            if (!chunk) chunk = @"";
+            // 按行切分；半行留在 lineBuffer，等下一块。
+            NSString *combined = [lineBuffer stringByAppendingString:chunk];
+            NSArray<NSString *> *lines = [combined componentsSeparatedByString:@"\n"];
+            NSMutableString *keep = [NSMutableString string];
+            for (NSUInteger i = 0; i < lines.count; i++) {
+                NSString *line = lines[i];
+                if (i == lines.count - 1) { [keep appendString:line]; break; }
+                if ([line hasSuffix:@"\r"]) line = [line substringToIndex:line.length - 1];
+                DXLogLine(log, line);
+                if (tail.length < 24000) [tail appendFormat:@"%@\n", line];
+            }
+            [lineBuffer setString:keep];
+        } else if (ready < 0 && errno != EINTR) {
+            break;
+        }
+
+        if (isCancelled && isCancelled()) {
+            if (!signalled) {
+                kill(pid, SIGTERM);
+                signalled = YES;
+                termAt = [NSDate date];
+                DXLogLine(log, @"\n[取消] 已向 make 发送 SIGTERM，等待退出…");
+            } else if (termAt && -[termAt timeIntervalSinceNow] > 2.0) {
+                kill(pid, SIGKILL);
+                DXLogLine(log, @"[取消] SIGTERM 超时，已发送 SIGKILL");
+            }
+        }
+        // 子进程已退出且管道可能还有数据：继续读到 EOF 为止
+        int status = 0;
+        pid_t waited = waitpid(pid, &status, WNOHANG);
+        if (waited == pid) {
+            // 压干管道
+            while ((ready = (int)read(fds[0], buffer, sizeof(buffer))) > 0) {
+                NSString *chunk = [[NSString alloc] initWithBytes:buffer length:(NSUInteger)ready encoding:NSUTF8StringEncoding] ?: @"";
+                for (NSString *line in [chunk componentsSeparatedByString:@"\n"]) DXLogLine(log, line);
+            }
+            close(fds[0]);
+            if (WIFEXITED(status)) return WEXITSTATUS(status);
+            if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+            return -1;
+        }
+    }
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
+
+#pragma mark - 工具链定位
+
+/// 工具链根目录。优先 App 包内（随安装签名，二进制才允许 exec），
+/// 其次 Documents 下的可扩展目录（Swift 按需安装在这里）。
+static NSString *DXExistingToolchainRoot(void) {
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    NSString *bundled = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Toolchain"];
+    [candidates addObject:bundled];
+    NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (documents.length) {
+        [candidates addObject:[documents stringByAppendingPathComponent:@"Dylix/Toolchain"]];
+        [candidates addObject:[documents stringByAppendingPathComponent:@"Workbench/Toolchain"]];
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *root in candidates) {
+        NSString *makefile = [root stringByAppendingPathComponent:@"theos-full/makefiles/common.mk"];
+        NSString *make = [root stringByAppendingPathComponent:@"theos-root/usr/bin/make"];
+        if ([fm fileExistsAtPath:makefile] && ([fm fileExistsAtPath:make] || [fm isExecutableFileAtPath:make])) return root;
+    }
+    return nil;
+}
+
+/// Theos 根：包内固定 theos-full；若运行时是平铺布局，退回 theos-root/theos。
+static NSString *DXTheosRoot(NSString *toolchain) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *relative in @[@"theos-full", @"theos-root/theos", @"theos"]) {
+        NSString *root = [toolchain stringByAppendingPathComponent:relative];
+        if ([fm fileExistsAtPath:[root stringByAppendingPathComponent:@"makefiles/common.mk"]]) return root;
+    }
+    return nil;
+}
+
+static NSArray<NSString *> *DXSDKDirectories(NSString *toolchain, NSString *theosRoot) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *base in @[theosRoot ?: @"", toolchain]) {
+        NSString *sdks = [base stringByAppendingPathComponent:@"sdks"];
+        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:sdks error:nil]) {
+            if (![name hasSuffix:@".sdk"] || ![name hasPrefix:@"iPhoneOS"]) continue;
+            NSString *path = [sdks stringByAppendingPathComponent:name];
+            if ([NSFileManager.defaultManager fileExistsAtPath:[path stringByAppendingPathComponent:@"SDKSettings.plist"]] ||
+                [NSFileManager.defaultManager fileExistsAtPath:[path stringByAppendingPathComponent:@"SDKSettings.json"]]) {
+                if (![out containsObject:path]) [out addObject:path];
+            }
+        }
+    }
+    return out;
+}
+
+static double DXSDKVersionScore(NSString *path) {
+    NSString *name = path.lastPathComponent;
+    NSString *v = [name stringByReplacingOccurrencesOfString:@"iPhoneOS" withString:@""];
+    v = [v stringByReplacingOccurrencesOfString:@".sdk" withString:@""];
+    NSArray *parts = [v componentsSeparatedByString:@"."];
+    double major = parts.count ? [parts[0] doubleValue] : 0;
+    double minor = parts.count > 1 ? [parts[1] doubleValue] : 0;
+    return major * 1000 + minor;
+}
+
+static NSString *DXSelectSDK(NSArray<NSString *> *sdks, NSString *requested) {
+    if (!sdks.count) return nil;
+    double wanted = 0;
+    BOOL hasWanted = NO;
+    if (requested.length) { wanted = DXSDKVersionScore([NSString stringWithFormat:@"iPhoneOS%@.sdk", requested]); hasWanted = wanted > 0; }
+    if (hasWanted) {
+        // 首选完全匹配；其次选不小于请求版本的最低版本；再其次选最高版本。
+        NSString *exact = nil;
+        NSString *lowestAbove = nil;
+        for (NSString *path in sdks) {
+            if (DXSDKVersionScore(path) == wanted) { exact = path; break; }
+            if (DXSDKVersionScore(path) >= wanted &&
+                (!lowestAbove || DXSDKVersionScore(path) < DXSDKVersionScore(lowestAbove))) lowestAbove = path;
+        }
+        if (exact) return exact;
+        if (lowestAbove) return lowestAbove;
+    }
+    NSString *best = sdks.firstObject;
+    for (NSString *path in sdks) if (DXSDKVersionScore(path) > DXSDKVersionScore(best)) best = path;
+    return best;
+}
+
+#pragma mark - 引擎
+
+@interface DylixCompilerEngine ()
+@property (nonatomic, strong) NSMutableString *liveTail;
+@end
+
+@implementation DylixCompilerEngine
+
+#pragma mark 环境
+
+- (NSDictionary<NSString *, NSString *> *)environmentForToolchain:(NSString *)toolchain
+                                                              theos:(NSString *)theosRoot
+                                                                sdk:(NSString *)sdk {
+    NSMutableDictionary *env = [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
+    NSMutableArray<NSString *> *pathDirs = [NSMutableArray array];
+    // 顺序：OLLVM clang 优先，其次 Theos 自带 coreutils / make / ldid。
+    [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"ollvm/bin"]];
+    [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"theos-root/usr/bin"]];
+    [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"theos-root/usr/lib/llvm-16/bin"]];
+    [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"bin-lld"]];
+    [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"theos-root/bin"]];
+    [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"helpers"]];
+    [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"theos-full/bin"]];
+    [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"swift-toolchain/usr/bin"]];
+    [pathDirs addObjectsFromArray:@[@"/usr/bin", @"/bin", @"/usr/sbin", @"/sbin"]];
+    env[@"PATH"] = [pathDirs componentsJoinedByString:@":"];
+    env[@"THEOS"] = theosRoot ?: @"";
+    env[@"SYSROOT"] = sdk ?: @"";
+    env[@"THEOS_SDK"] = sdk ?: @"";
+    env[@"LC_ALL"] = @"C";
+    env[@"LANG"] = @"C";
+    env[@"COPYFILE_DISABLE"] = @"1";
+    env[@"THEOS_PLATFORM_DEB_COMPRESSION_LEVEL"] = @"1";
+    env[@"THEOS_USE_FAKEROOT"] = @"0";
+
+    NSMutableArray<NSString *> *libs = [NSMutableArray array];
+    [libs addObject:[toolchain stringByAppendingPathComponent:@"theos-root/usr/lib"]];
+    [libs addObject:[toolchain stringByAppendingPathComponent:@"theos-root/usr/lib/llvm-16/lib"]];
+    [libs addObject:[toolchain stringByAppendingPathComponent:@"ollvm/lib"]];
+    [libs addObject:[toolchain stringByAppendingPathComponent:@"swift-toolchain/usr/lib/swift"]];
+    NSString *existingLD = env[@"LD_LIBRARY_PATH"];
+    NSString *existingDYLD = env[@"DYLD_LIBRARY_PATH"];
+    if (existingLD.length) [libs addObject:existingLD];
+    env[@"LD_LIBRARY_PATH"] = [libs componentsJoinedByString:@":"];
+    env[@"DYLD_LIBRARY_PATH"] = [[libs arrayByAddingObject:existingDYLD ?: @""] componentsJoinedByString:@":"];
+    env[@"PERL5LIB"] = [NSString stringWithFormat:@"%@:%@",
+        [toolchain stringByAppendingPathComponent:@"theos-root/usr/lib/perl5"],
+        [toolchain stringByAppendingPathComponent:@"theos-root/lib/perl5"]];
+    return env;
+}
+
+#pragma mark Makefile
+
+static NSString *DXSafeName(NSString *raw) {
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < raw.length; i++) {
+        unichar c = [raw characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') [out appendFormat:@"%C", c];
+        else [out appendString:@"_"];
+    }
+    if (!out.length) [out appendString:@"DylixProduct"];
+    return out;
+}
+
+static NSString *DXMakeEscaped(NSString *text) {
+    return [text stringByReplacingOccurrencesOfString:@" " withString:@"\\ "];
+}
+
+static NSString *DXMakefileForProduct(NSString *product,
+                                      NSArray<NSString *> *relativeSources,
+                                      NSDictionary *config,
+                                      NSString *sdkVersion,
+                                      NSString *minimum,
+                                      NSString *arch,
+                                      NSString *scheme,
+                                      NSString *installName) {
+    NSString *safe = DXSafeName(product);
+    NSMutableArray *lines = [NSMutableArray array];
+    [lines addObject:@"# 由 Dylix work3 生成 · 子进程 Theos 构建"];
+    [lines addObject:[NSString stringWithFormat:@"TARGET = iphone:clang:%@:%@", sdkVersion, minimum]];
+    [lines addObject:[NSString stringWithFormat:@"ARCHS = %@", arch]];
+    if (scheme.length) [lines addObject:[NSString stringWithFormat:@"THEOS_PACKAGE_SCHEME = %@", scheme]];
+    [lines addObject:@"include $(THEOS)/makefiles/common.mk"];
+    [lines addObject:@""];
+    [lines addObject:[NSString stringWithFormat:@"TWEAK_NAME = %@", safe]];
+    [lines addObject:[NSString stringWithFormat:@"%@_FILES = %@", safe,
+        DXMakeEscaped([relativeSources componentsJoinedByString:@" "])]];
+
+    NSMutableArray *flags = [NSMutableArray array];
+    if (![config[@"objcArc"] isEqual:@NO]) [flags addObject:@"-fobjc-arc"];
+    NSString *optimization = config[@"optimization"];
+    if (![optimization isKindOfClass:NSString.class] || !optimization.length) optimization = @"-O2";
+    if ([@[@"-O0", @"-O1", @"-O2", @"-O3", @"-Os", @"-Oz"] containsObject:optimization]) [flags addObject:optimization];
+    NSString *cxx = config[@"cxxStandard"];
+    if ([@[@"c++98", @"gnu++98", @"c++11", @"gnu++11", @"c++14", @"gnu++14", @"c++17", @"gnu++17", @"c++20", @"gnu++20"] containsObject:cxx])
+        [flags addObject:[@"-std=" stringByAppendingString:cxx]];
+    for (NSString *include in config[@"includeDirectories"]) {
+        if (![include isKindOfClass:NSString.class]) continue;
+        NSString *p = [include isEqualToString:@"."] ? @"$(THEOS_PROJECT_DIR)" : include;
+        [flags addObject:[NSString stringWithFormat:@"-I%@", DXMakeEscaped(p)]];
+    }
+    for (NSString *define in config[@"defines"]) {
+        if (![define isKindOfClass:NSString.class] || !define.length) continue;
+        [flags addObject:[@"-D" stringByAppendingString:DXMakeEscaped(define)]];
+    }
+    for (NSString *warning in config[@"warningFlags"]) {
+        if ([warning isKindOfClass:NSString.class] && ([warning hasPrefix:@"-W"] || [warning isEqual:@"-w"]))
+            [flags addObject:warning];
+    }
+    NSString *prefix = config[@"prefixHeader"];
+    if ([prefix isKindOfClass:NSString.class] && prefix.length)
+        [flags addObject:[NSString stringWithFormat:@"-include %@", DXMakeEscaped(prefix)]];
+    for (NSString *forced in config[@"forcedIncludes"])
+        if ([forced isKindOfClass:NSString.class] && forced.length)
+            [flags addObject:[NSString stringWithFormat:@"-include %@", DXMakeEscaped(forced)]];
+    if (flags.count) [lines addObject:[NSString stringWithFormat:@"%@_CFLAGS = %@", safe, [flags componentsJoinedByString:@" "]]];
+
+    NSArray *frameworks = config[@"frameworks"];
+    if (frameworks.count) [lines addObject:[NSString stringWithFormat:@"%@_FRAMEWORKS = %@", safe, [frameworks componentsJoinedByString:@" "]]];
+    NSArray *libraries = config[@"libraries"];
+    if (libraries.count) [lines addObject:[NSString stringWithFormat:@"%@_LIBRARIES = %@", safe, [libraries componentsJoinedByString:@" "]]];
+    if (installName.length) [lines addObject:[NSString stringWithFormat:@"%@_LDFLAGS = -install_name %@", safe, installName]];
+    [lines addObject:@""];
+    [lines addObject:@"include $(THEOS)/makefiles/tweak.mk"];
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+#pragma mark 源码复制
+
+static BOOL DXCopyProject(NSString *source, NSString *destination, NSError **error) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm createDirectoryAtPath:destination withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+    NSArray *skip = @[@".git", @".svn", @".theos", @".build", @"build", @"DerivedData", @"packages", @"node_modules", @"__pycache__"];
+    NSDirectoryEnumerator *e = [fm enumeratorAtPath:source];
+    for (NSString *relative in e) {
+        if ([relative hasPrefix:@"._"] || [relative.lastPathComponent isEqualToString:@".DS_Store"]) continue;
+        NSArray *parts = [relative pathComponents];
+        BOOL skipped = NO;
+        for (NSString *part in parts) if ([skip containsObject:part]) { skipped = YES; break; }
+        if (skipped) { [e skipDescendants]; continue; }
+        NSString *from = [source stringByAppendingPathComponent:relative];
+        NSString *to = [destination stringByAppendingPathComponent:relative];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:from isDirectory:&isDir]) continue;
+        if (isDir) {
+            [fm createDirectoryAtPath:to withIntermediateDirectories:YES attributes:nil error:nil];
+        } else {
+            [fm createDirectoryAtPath:to.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+            [fm removeItemAtPath:to error:nil];
+            if (![fm copyItemAtPath:from toPath:to error:nil]) {
+                if (error) *error = [NSError errorWithDomain:@"Dylix.Build" code:2 userInfo:@{NSLocalizedDescriptionKey:
+                    [NSString stringWithFormat:@"复制源码失败：%@", relative]}];
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+#pragma mark - 构建入口
+
+- (void)build {
+    if (TMCBuildRunning) {
+        if (self.statusTextHandler) self.statusTextHandler(@"已有构建正在执行，请等待当前任务完成。");
+        return;
+    }
+    self.cancelRequested = NO;
+    TMCBuildRunning = YES;
+    self.hasBuilt = NO;
+    self.lastPackage = nil;
+    self.lastReport = nil;
+    self.liveTail = [NSMutableString string];
+    TFScreenAwakeSet(@"build", YES);
+    if (self.statusTextHandler) self.statusTextHandler(@"准备子进程工具链（Theos / OLLVM / Swift）…");
+
+    NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *buildDir = [documents stringByAppendingPathComponent:[@"Build-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    self.lastBuild = buildDir;
+    NSError *error = nil;
+    if (![NSFileManager.defaultManager createDirectoryAtPath:buildDir withIntermediateDirectories:YES attributes:nil error:&error]) {
+        [self finishWithReport:@{@"success": @NO, @"packageError": [@"创建构建目录失败：" stringByAppendingString:error.localizedDescription ?: @""]}];
+        return;
+    }
+    [[NSJSONSerialization dataWithJSONObject:@{@"startedAt": @(NSDate.date.timeIntervalSince1970)} options:0 error:nil]
+        writeToFile:[buildDir stringByAppendingPathComponent:@".build-in-progress.json"] atomically:YES];
+
+    NSTimeInterval startedAt = NSDate.date.timeIntervalSince1970;
+    NSTimeInterval startedUptime = NSProcessInfo.processInfo.systemUptime;
+    NSString *logPath = [buildDir stringByAppendingPathComponent:@"build.log"];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        FILE *log = fopen(logPath.fileSystemRepresentation, "w+");
+        if (!log) {
+            dispatch_async(dispatch_get_main_queue(), ^{ [self finishWithReport:@{@"success": @NO, @"packageError": @"无法创建 build.log"}]; });
+            return;
+        }
+        DXLog(log, @"BUILD STARTED — %s\n", NSDate.date.description.UTF8String);
+        DXLog(log, @"调度方式：子进程 Theos（make / clang / ldid / dpkg-deb）\n");
+
+        // 1) 工程目录
+        NSString *projectDirectory = self.importedProject;
+        NSString *temporaryProject = nil;
+        if (!projectDirectory.length) {
+            // --self-test / 空项目：生成一个最小工程
+            temporaryProject = [buildDir stringByAppendingPathComponent:@"Project"];
+            [NSFileManager.defaultManager createDirectoryAtPath:temporaryProject withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *source = self.importedSource;
+            if (!source.length) {
+                source = [temporaryProject stringByAppendingPathComponent:@"Smoke.m"];
+                [@"#import <Foundation/Foundation.h>\n@interface DylixSmoke : NSObject\n-(NSString*)message;\n@end\n@implementation DylixSmoke\n-(NSString*)message { return @\"Built with Theos subprocess\"; }\n@end\n"
+                    writeToFile:source atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
+            if (source.length) {
+                NSString *name = source.lastPathComponent;
+                NSString *dest = [temporaryProject stringByAppendingPathComponent:name];
+                [NSFileManager.defaultManager copyItemAtPath:source toPath:dest error:nil];
+            }
+            [@"{\"name\":\"DylixSmoke\",\"sources\":[\"Smoke.m\"],\"package\":false}" writeToFile:[temporaryProject stringByAppendingPathComponent:@"MobileCompiler.json"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            projectDirectory = temporaryProject;
+        }
+
+        NSDictionary *config = TMCEffectiveBuildOptions(DylixCompilerProjectConfig(projectDirectory), NSUserDefaults.standardUserDefaults);
+        NSArray *sources = DylixCompilerSourcePaths(projectDirectory);
+        if (!sources.count) {
+            NSError *noSources = [NSError errorWithDomain:@"Dylix.Build" code:3 userInfo:@{NSLocalizedDescriptionKey: @"工程里没有可用源码（.m/.mm/.x/.xm/.c/.cpp/.swift）。"}];
+            [self completeBuild:@{} log:log buildDir:buildDir startedAt:startedAt startedUptime:startedUptime error:noSources tail:self.liveTail];
+            return;
+        }
+
+        // 2) 工具链
+        NSString *toolchain = DXExistingToolchainRoot();
+        if (!toolchain) {
+            NSError *missing = [NSError errorWithDomain:@"Dylix.Build" code:4 userInfo:@{NSLocalizedDescriptionKey:
+                @"App 内没有找到工具链（Toolchain/theos-full/makefiles/common.mk）。请安装包含完整 Theos / OLLVM 的 work3 发行包。"}];
+            [self completeBuild:@{} log:log buildDir:buildDir startedAt:startedAt startedUptime:startedUptime error:missing tail:self.liveTail];
+            return;
+        }
+        NSString *theos = DXTheosRoot(toolchain);
+        NSArray<NSString *> *sdks = DXSDKDirectories(toolchain, theos);
+        NSString *requestedSDK = [config[@"sdkVersion"] isKindOfClass:NSString.class]
+            ? config[@"sdkVersion"]
+            : ([[NSUserDefaults standardUserDefaults] stringForKey:@"StudioSDKVersion"] ?: @"16.5");
+        NSString *sdk = DXSelectSDK(sdks, requestedSDK);
+        if (!theos || !sdk) {
+            NSString *why = !theos ? @"Theos makefiles 缺失" : @"iPhoneOS SDK 缺失（工具链 sdks/ 目录为空）";
+            NSError *missing = [NSError errorWithDomain:@"Dylix.Build" code:5 userInfo:@{NSLocalizedDescriptionKey:
+                [NSString stringWithFormat:@"工具链不完整：%@。请重新安装 work3 或到工具链页修复。", why]}];
+            [self completeBuild:@{} log:log buildDir:buildDir startedAt:startedAt startedUptime:startedUptime error:missing tail:self.liveTail];
+            return;
+        }
+        NSString *sdkVersion = [[sdk.lastPathComponent stringByReplacingOccurrencesOfString:@"iPhoneOS" withString:@""] stringByReplacingOccurrencesOfString:@".sdk" withString:@""];
+        NSString *minimum = [config[@"deploymentTarget"] isKindOfClass:NSString.class] ? config[@"deploymentTarget"] : @"15.0";
+        // 最低版本不能高于 SDK 版本，否则 Theos 会拒绝
+        if ([minimum compare:sdkVersion options:NSNumericSearch] == NSOrderedDescending) minimum = @"15.0";
+        NSString *cpu = [config[@"cpuArchitecture"] isEqual:@"arm64e"] ? @"arm64e" : @"arm64";
+        NSString *product = [config[@"productName"] isKindOfClass:NSString.class] ? config[@"productName"]
+                          : [config[@"name"] isKindOfClass:NSString.class] ? config[@"name"] : @"DylixProduct";
+        NSArray *schemes = [config[@"packageSchemes"] isKindOfClass:NSArray.class] ? config[@"packageSchemes"] : @[@"rootless"];
+        NSString *primaryScheme = [config[@"packageScheme"] isKindOfClass:NSString.class] ? config[@"packageScheme"] : schemes.firstObject ?: @"rootless";
+
+        DXLog(log, @"toolchain=%s\nTHEOS=%s\nSDK=%s (%s)\nARCHS=%s · 最低 %s · scheme=%s\n",
+              toolchain.UTF8String, theos.UTF8String, sdk.lastPathComponent.UTF8String, sdkVersion.UTF8String,
+              cpu.UTF8String, minimum.UTF8String, primaryScheme.UTF8String);
+        NSDictionary *env = [self environmentForToolchain:toolchain theos:theos sdk:sdk];
+        NSString *bash = [toolchain stringByAppendingPathComponent:@"helpers/bash"];
+        if (![[NSFileManager defaultManager] isExecutableFileAtPath:bash])
+            bash = [toolchain stringByAppendingPathComponent:@"theos-root/usr/bin/bash"];
+        if (![[NSFileManager defaultManager] isExecutableFileAtPath:bash]) bash = @"/bin/bash";
+        NSString *make = [toolchain stringByAppendingPathComponent:@"theos-root/usr/bin/make"];
+        if (![[NSFileManager defaultManager] isExecutableFileAtPath:make]) make = @"/usr/bin/make";
+
+        [self progress:@"复制工程到构建目录…" fraction:0.05];
+
+        // 3) 复制工程（Theos 在副本里生成 .theos，不污染用户目录）
+        NSString *work = [buildDir stringByAppendingPathComponent:@"TheosProject"];
+        NSError *copyError = nil;
+        if (!DXCopyProject(projectDirectory, work, &copyError)) {
+            [self completeBuild:@{} log:log buildDir:buildDir startedAt:startedAt startedUptime:startedUptime error:copyError tail:self.liveTail];
+            return;
+        }
+        // 相对源码路径（原工程 → 副本保持同一相对路径）
+        NSMutableArray<NSString *> *relativeSources = [NSMutableArray array];
+        for (NSString *source in sources) {
+            NSString *relative = [source substringFromIndex:MIN(source.length, projectDirectory.length + 1)];
+            if ([NSFileManager.defaultManager fileExistsAtPath:[work stringByAppendingPathComponent:relative]])
+                [relativeSources addObject:relative];
+        }
+        if (!relativeSources.count) {
+            NSError *copyMissing = [NSError errorWithDomain:@"Dylix.Build" code:6 userInfo:@{NSLocalizedDescriptionKey: @"源码复制后缺失，无法生成 Makefile。"}];
+            [self completeBuild:@{} log:log buildDir:buildDir startedAt:startedAt startedUptime:startedUptime error:copyMissing tail:self.liveTail];
+            return;
+        }
+
+        // 4) 构建一次（主包类型），随后按每种包类型复用同一个 dylib。
+        NSMutableArray<NSDictionary *> *commands = [NSMutableArray array];
+        NSMutableArray<NSString *> *named = [NSMutableArray array];
+        NSMutableArray<NSDictionary *> *packages = [NSMutableArray array];
+        NSString *builtDylib = nil;
+        NSString *packageError = nil;
+        BOOL overall = YES;
+
+        NSString *installName = [primaryScheme isEqual:@"roothide"]
+            ? [NSString stringWithFormat:@"@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/%@.dylib", product]
+            : [NSString stringWithFormat:@"@rpath/%@.dylib", product];
+        NSString *makefile = DXMakefileForProduct(product, relativeSources, config, sdkVersion, minimum, cpu, primaryScheme, installName);
+        [makefile writeToFile:[work stringByAppendingPathComponent:@"Makefile"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+        // Swift 源码需要 swiftc：缺了就明确报错，不要让 make 抛一句 not found。
+        BOOL hasSwift = NO;
+        for (NSString *relative in relativeSources) if ([relative.pathExtension.lowercaseString isEqual:@"swift"]) hasSwift = YES;
+        NSString *swiftc = [toolchain stringByAppendingPathComponent:@"swift-toolchain/usr/bin/swiftc"];
+        BOOL swiftReady = [[NSFileManager defaultManager] isExecutableFileAtPath:swiftc];
+        if (hasSwift && !swiftReady) {
+            NSError *swiftError = [NSError errorWithDomain:@"Dylix.Build" code:7 userInfo:@{NSLocalizedDescriptionKey:
+                @"工程含 .swift 源码，但工具链里没有 swiftc。请在“工具 → 工具链”里安装 Swift 6.4.3 组件后再构建。"}];
+            [self completeBuild:@{} log:log buildDir:buildDir startedAt:startedAt startedUptime:startedUptime error:swiftError tail:self.liveTail];
+            return;
+        }
+
+        [self progress:[NSString stringWithFormat:@"编译（%@）…", primaryScheme] fraction:0.12];
+        NSMutableArray *args = [NSMutableArray arrayWithObjects:@"-C", work, @"DEBUG=0", @"FINALPACKAGE=1",
+            [NSString stringWithFormat:@"SHELL=%@", bash],
+            [NSString stringWithFormat:@"THEOS=%@", theos],
+            [NSString stringWithFormat:@"SYSROOT=%@", sdk], nil];
+        NSDate *t0 = [NSDate date];
+        NSError *launchError = nil;
+        int rc = DXRunProcess(make, args, env, work, log, ^BOOL { return self.cancelRequested; }, self.liveTail, &launchError);
+        NSString *commandText = [NSString stringWithFormat:@"make -C %@ THEOS=%@ SYSROOT=%@ SHELL=%@", work, theos, sdk, bash];
+        [commands addObject:@{@"command": commandText, @"exit": @(rc), @"stage": @"build", @"scheme": primaryScheme}];
+        DXLog(log, @"make exit=%d（%.1f 秒）\n", rc, -[t0 timeIntervalSinceNow]);
+        if (launchError) {
+            overall = NO;
+            packageError = launchError.localizedDescription;
+        } else if (rc != 0) {
+            overall = NO;
+            packageError = [NSString stringWithFormat:@"Theos 编译失败（make exit=%d）。请查看 build.log 中的 error: 行。", rc];
+        } else {
+            // 找刚生成的 dylib
+            NSString *objRoot = [work stringByAppendingPathComponent:@".theos"];
+            NSMutableArray<NSString *> *found = [NSMutableArray array];
+            NSDirectoryEnumerator *en = [NSFileManager.defaultManager enumeratorAtPath:objRoot];
+            for (NSString *rel in en) {
+                if (![rel.pathExtension.lowercaseString isEqualToString:@"dylib"]) continue;
+                [found addObject:[objRoot stringByAppendingPathComponent:rel]];
+            }
+            NSString *newest = nil;
+            NSDate *newestDate = [NSDate distantPast];
+            for (NSString *path in found) {
+                NSDate *date = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil][NSFileModificationDate];
+                if (date && [date compare:newestDate] == NSOrderedDescending) { newestDate = date; newest = path; }
+            }
+            if (!newest) {
+                overall = NO;
+                packageError = @"make 成功但 .theos 里没有找到 dylib 产物。";
+            } else {
+                builtDylib = newest;
+                DXLog(log, @"dylib：%s\n", newest.lastPathComponent.UTF8String);
+            }
+        }
+
+        if (overall && builtDylib.length) {
+            // 5) 补 ad-hoc 签名
+            NSString *ldid = [toolchain stringByAppendingPathComponent:@"theos-root/usr/bin/ldid"];
+            if ([[NSFileManager defaultManager] isExecutableFileAtPath:ldid] && !self.cancelRequested) {
+                [self progress:@"签名动态库（ldid -S）…" fraction:0.35];
+                NSMutableString *tail = [NSMutableString string];
+                int rc = DXRunProcess(ldid, @[@"-S", builtDylib], env, work.stringByDeletingLastPathComponent, log,
+                                      ^BOOL { return self.cancelRequested; }, tail, NULL);
+                DXLog(log, @"ldid -S exit=%d\n", rc);
+            }
+            // 6) 输出命名 + 打包
+            NSError *namingError = nil;
+            NSString *debPattern = config[@"outputPattern-deb"] ?: TMCDefaultOutputPattern(@"deb");
+            NSString *dylibPattern = [config[@"exportDylib"] boolValue] ? (config[@"outputPattern-dylib"] ?: @"DylixProduct") : @"{product}";
+            NSDictionary *namingContext = TMCOutputContext(projectDirectory, product, [NSDate date]);
+            NSString *dylibName = TMCOutputFilename(dylibPattern, @"dylib", namingContext, &namingError);
+            NSString *debName = TMCOutputFilename(debPattern, @"deb", namingContext, &namingError);
+            if (!dylibName || !debName) {
+                overall = NO;
+                packageError = namingError.localizedDescription ?: @"输出文件名无效";
+            } else {
+                NSString *copy = [buildDir stringByAppendingPathComponent:dylibName];
+                NSError *copyErr = nil;
+                [[NSFileManager defaultManager] removeItemAtPath:copy error:nil];
+                if (![[NSFileManager defaultManager] copyItemAtPath:builtDylib toPath:copy error:&copyErr]) {
+                    overall = NO;
+                    packageError = [NSString stringWithFormat:@"导出 dylib 失败：%@", copyErr.localizedDescription];
+                } else {
+                    [named addObject:dylibName];
+                    DXLog(log, @"导出 dylib：%s\n", dylibName.UTF8String);
+                    NSData *dylibData = [NSData dataWithContentsOfFile:copy];
+                    NSError *signError = nil;
+                    if (dylibData && !TMCValidateDylibSignature(dylibData, &signError)) {
+                        // Theos 的 clang 通常会带 -adhoc_codesign；没有就再补签一次。
+                        NSMutableString *tail = [NSMutableString string];
+                        DXRunProcess(ldid, @[@"-S", copy], env, work, log, ^BOOL { return self.cancelRequested; }, tail, NULL);
+                        dylibData = [NSData dataWithContentsOfFile:copy];
+                        if (!TMCValidateDylibSignature(dylibData, &signError)) {
+                            overall = NO;
+                            packageError = [NSString stringWithFormat:@"dylib 签名无效：%@", signError.localizedDescription];
+                        }
+                    }
+                    // 7) 组 deb
+                    NSArray *packageSchemes = [config[@"package"] boolValue] ? (schemes.count ? schemes : @[primaryScheme]) : @[];
+                    BOOL hasControl = [[NSFileManager defaultManager] fileExistsAtPath:[work stringByAppendingPathComponent:@"control"]];
+                    NSMutableArray *plists = [NSMutableArray array];
+                    for (NSString *file in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:work error:nil])
+                        if ([file.pathExtension.lowercaseString isEqualToString:@"plist"]) [plists addObject:file];
+                    for (NSString *scheme in packageSchemes) {
+                        if (self.cancelRequested) { overall = NO; packageError = @"构建已取消"; break; }
+                        NSString *variantName = schemes.count > 1
+                            ? TMCVariantOutputFilename(debPattern, @"deb", namingContext, packageSchemes, scheme, &namingError)
+                            : debName;
+                        if (!variantName) { packageError = namingError.localizedDescription; break; }
+                        NSData *deb = nil;
+                        NSError *pkgError = nil;
+                        NSData *image = [NSData dataWithContentsOfFile:copy];
+                        if (hasControl && plists.count == 1) {
+                            NSString *control = [NSString stringWithContentsOfFile:[work stringByAppendingPathComponent:@"control"] encoding:NSUTF8StringEncoding error:nil];
+                            NSData *filter = [NSData dataWithContentsOfFile:[work stringByAppendingPathComponent:plists.firstObject]];
+                            if (control.length && filter.length) {
+                                deb = TMCDebPackageWithResources(image, product, filter, TMCControlForScheme(control, scheme), work, scheme, config, &pkgError);
+                            } else {
+                                pkgError = [NSError errorWithDomain:@"Dylix.Build" code:8 userInfo:@{NSLocalizedDescriptionKey:
+                                    @"工程的 control 或过滤 plist 读取失败，无法打包。"}];
+                            }
+                        } else {
+                            deb = TMCDebPackageForProject(image, product, @"com.example.target", scheme, work, config, &pkgError);
+                        }
+                        if (!deb) {
+                            overall = NO;
+                            packageError = pkgError.localizedDescription ?: @"打包失败";
+                            break;
+                        }
+                        NSString *debPath = [buildDir stringByAppendingPathComponent:variantName];
+                        if (![deb writeToFile:debPath options:NSDataWritingAtomic error:&pkgError]) {
+                            overall = NO;
+                            packageError = pkgError.localizedDescription ?: @"写入 deb 失败";
+                            break;
+                        }
+                        self.lastPackage = debPath;
+                        NSString *artifactName = schemes.count > 1 ? variantName : variantName;
+                        [named addObject:artifactName];
+                        [packages addObject:@{@"name": artifactName, @"bytes": @(deb.length), @"scheme": scheme}];
+                        DXLog(log, @"打包：%s（%lu 字节，%@）\n", artifactName.UTF8String, (unsigned long)deb.length, scheme);
+                    }
+                }
+            }
+        }
+
+        if (self.cancelRequested) { overall = NO; if (!packageError) packageError = @"构建已取消"; }
+        NSDictionary *report = @{
+            @"success": @(overall),
+            @"commands": commands,
+            @"packages": packages,
+            @"namedArtifacts": named,
+            @"package": packages.firstObject ?: @{},
+            @"packageError": packageError ?: @"",
+            @"toolchain": @{@"root": toolchain, @"theos": theos, @"sdk": sdk, @"scheme": @"subprocess"},
+            @"runtimeVerified": @NO,
+            @"checkpoint": @"none",
+            @"startedAt": @(startedAt),
+            @"finishedAt": @(NSDate.date.timeIntervalSince1970),
+            @"durationSeconds": @(NSProcessInfo.processInfo.systemUptime - startedUptime),
+        };
+        [self completeBuild:report log:log buildDir:buildDir startedAt:startedAt startedUptime:startedUptime error:nil tail:self.liveTail];
+    });
+}
+
+#pragma mark - 完成
+
+- (void)progress:(NSString *)label fraction:(double)fraction {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.statusTextHandler) self.statusTextHandler(label);
+        if (self.buildProgress) self.buildProgress(label, fraction);
+    });
+}
+
+- (void)finishWithReport:(NSDictionary *)report {
+    self.lastReport = report;
+    self.hasBuilt = NO;
+    TMCBuildRunning = NO;
+    TFScreenAwakeSet(@"build", NO);
+    if (self.statusTextHandler) self.statusTextHandler(report[@"packageError"] ?: @"构建失败");
+    if (self.buildCompletion) self.buildCompletion([report[@"success"] boolValue]);
+}
+
+- (void)completeBuild:(NSDictionary *)report
+                   log:(FILE *)log
+              buildDir:(NSString *)buildDir
+             startedAt:(NSTimeInterval)startedAt
+         startedUptime:(NSTimeInterval)startedUptime
+                 error:(NSError *)error
+                  tail:(NSString *)tail {
+    NSMutableDictionary *final = [report mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (error) {
+        final[@"success"] = @NO;
+        final[@"packageError"] = error.localizedDescription ?: @"未知错误";
+    }
+    if (!final[@"startedAt"]) final[@"startedAt"] = @(startedAt);
+    if (!final[@"finishedAt"]) final[@"finishedAt"] = @(NSDate.date.timeIntervalSince1970);
+    if (!final[@"durationSeconds"]) final[@"durationSeconds"] = @(NSProcessInfo.processInfo.systemUptime - startedUptime);
+    BOOL success = [final[@"success"] boolValue];
+    if (error) DXLog(log, @"BUILD FAILED — %s\n", error.localizedDescription.UTF8String);
+    // 失败时把输出末尾附进 report，UI 可直接显示
+    if (!success && tail.length) {
+        NSString *trimmed = tail.length > 4000 ? [tail substringFromIndex:tail.length - 4000] : tail;
+        final[@"outputTail"] = trimmed;
+        if (!final[@"packageError"] || [final[@"packageError"] length] < 20) {
+            final[@"packageError"] = [NSString stringWithFormat:@"构建失败。日志末尾：\n%@", trimmed];
+        }
+    }
+    DXLog(log, @"%s · 耗时 %.2f 秒\n", success ? "构建成功" : "构建失败", [final[@"durationSeconds"] doubleValue]);
+    NSData *json = [NSJSONSerialization dataWithJSONObject:final options:NSJSONWritingPrettyPrinted error:nil];
+    [json writeToFile:[buildDir stringByAppendingPathComponent:@"report.json"] atomically:YES];
+    if (log) fclose(log);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.lastReport = final;
+        self.hasBuilt = NO;
+        TMCBuildRunning = NO;
+        TFScreenAwakeSet(@"build", NO);
+        if (self.statusTextHandler) {
+            self.statusTextHandler(success ? [NSString stringWithFormat:@"构建成功 · %lu 个源码\n日志与产物已保存，可导出完整文件。", (unsigned long)[final[@"commands"] count]]
+                                           : (final[@"packageError"] ?: @"构建失败"));
+        }
+        if (self.buildCompletion) self.buildCompletion(success);
+    });
+}
+
+@end
