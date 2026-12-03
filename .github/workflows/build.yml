@@ -51,17 +51,26 @@ jobs:
         uses: actions/cache@v4
         with:
           path: BundledToolchain.tar.gz
-          key: work3-toolchain-v2
+          key: work3-toolchain-v3
 
       - name: 装配工具链
         run: |
           set -euo pipefail
           if [ -f BundledToolchain.tar.gz ]; then
-            mkdir -p BundledToolchain && tar xzf BundledToolchain.tar.gz -C BundledToolchain
+            # 旧缓存 tar 带顶层 BundledToolchain/，先解到临时目录再压平
+            rm -rf /tmp/tcx && mkdir -p /tmp/tcx BundledToolchain
+            tar xzf BundledToolchain.tar.gz -C /tmp/tcx
+            if [ -d /tmp/tcx/BundledToolchain ]; then SRC=/tmp/tcx/BundledToolchain; else SRC=/tmp/tcx; fi
+            cp -R "$SRC/." BundledToolchain/
+            rm -rf /tmp/tcx
           else
             bash scripts/work3/prepare_toolchain.sh BundledToolchain
-            tar czf BundledToolchain.tar.gz BundledToolchain
+            rm -f BundledToolchain.tar.gz
+            tar czf BundledToolchain.tar.gz -C BundledToolchain .
           fi
+          # 缓存恢复后 tar 可能丢执行位，统一补回
+          chmod +x BundledToolchain/ollvm/bin/clang BundledToolchain/swift-toolchain/usr/bin/swiftc \
+                   BundledToolchain/theos-root/usr/bin/make BundledToolchain/helpers/bash 2>/dev/null || true
           du -sh BundledToolchain
           test -f BundledToolchain/theos-full/makefiles/common.mk
           test -x BundledToolchain/ollvm/bin/clang
