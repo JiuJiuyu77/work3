@@ -1150,7 +1150,17 @@ static void handle_process_exit(struct task *task, int code) {
     BOOL on = [self isAOJITEnabled];
     const char *cmd = on ? "on" : "off";
     int rc = jit_control(cmd, strlen(cmd));
-    NSLog(@"ISHKernel: [AOJIT] %s (rc=%d)", cmd, rc);
+    // [T-aojit-build-truth] Log the runtime's own description once per boot.
+    // "AOJIT on" used to be the only line, which reads like the optimization is
+    // active even in a build that has neither a translator nor an AOT image
+    // (jit_emit=false, nothing linked) — then the only real mode is the gadget
+    // interpreter and the UI's 2–4× claim is wrong. First two lines say it.
+    NSString *report = [self aojitStatusReport];
+    NSArray<NSString *> *head = [report componentsSeparatedByString:@"\n"];
+    NSString *summary = head.count >= 3
+        ? [NSString stringWithFormat:@"%@ | %@ | %@", head[0], head[1], head[2]]
+        : report;
+    NSLog(@"ISHKernel: [AOJIT] %s (rc=%d) · %@", cmd, rc, summary);
 }
 
 + (NSString *)aojitStatusReport {

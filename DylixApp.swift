@@ -1,4 +1,5 @@
 import SwiftUI
+import Foundation
 import ObjectiveC
 import FileProvider
 import UserNotifications
@@ -135,6 +136,11 @@ struct DylixApp: App {
         // [T-crash-breadcrumbs] Rotate the previous run's breadcrumbs and start
         // this run's ring + 15 s resource sampling, before anything else runs.
         CrashBreadcrumbs.start()
+        // [T-launch-stage-crumbs] A launch crash that dies before the UI appears
+        // leaves no UI log at all. Mark each launch stage in the durable ring so
+        // the NEXT launch can read `previousRunFiles` and say exactly how far we
+        // got: "launch stage=init.begin" … "init.done".
+        CrashBreadcrumbs.record("launch", detail: "stage=init.begin")
         ResourceSampler.shared.start()
         // [T-auto-grouping-default-on] Auto-grouping ships ON. `bool(forKey:)`
         // returns false for an unregistered key, so the default has to be
@@ -151,6 +157,7 @@ struct DylixApp: App {
         // [T-voice-input-mode-preference-ios] Pin the lazy static to the real
         // launch instant.
         _ = Self.processLaunchedAt
+        CrashBreadcrumbs.record("launch", detail: "stage=init.afterDefaults")
         #if DEBUG
         try? debugServer.start(port: 8321)
         #endif
@@ -159,10 +166,12 @@ struct DylixApp: App {
         // storm that has caused 0x8BADF00D scene-update watchdog kills on
         // markdown tables during streaming.
         NSTextContainerSetSizeGuard.install()
+        CrashBreadcrumbs.record("launch", detail: "stage=init.textContainerGuard")
         // Enable in-app language override for String(localized:) and UIKit strings
         Bundle.enableLanguageOverride()
         let lang = UserDefaults.standard.string(forKey: "appLanguage") ?? ""
         Bundle.setLanguage(lang.isEmpty ? nil : lang)
+        CrashBreadcrumbs.record("launch", detail: "stage=init.language")
         // [T-ios-soul-name-sidebar-stale] Pre-load cachedMetadata synchronously so
         // ContentView's `@State soulName` gets the real SOUL.md name on its very
         // first render instead of the `.default` stub ("Dylix"). Without this the
@@ -170,16 +179,25 @@ struct DylixApp: App {
         // .onAppear refresh) locks the sidebar title to the default even when the
         // user set a custom name. refreshCache() only reads the tiny SOUL.md file.
         SoulStore.refreshCache()
-        // Pre-warm KaTeX WKWebView as fallback for formulas SwiftMath can't render
-        KaTeXRenderer.shared.warmUp()
-        // Pre-warm the biometric capability probe off the main thread. The
-        // first LAContext.canEvaluatePolicy call cold-starts the
-        // LocalAuthentication XPC daemon (~500 ms); without this it would run
-        // inline on the first sessionContextMenu builder during scroll and
-        // hang a frame. (T-ios-biometric-probe-scroll-hang)
-        BiometricAuth.prewarm()
-        // Clean up Live Activities left over from a previous app session (e.g. app was killed)
-        AgentLiveActivityManager.shared.cleanupStaleActivities(source: "DylixApp.init")
+        // [T-launch-cold-start-jetsam] Keep the launch path light. Everything below
+        // used to run SYNCHRONOUSLY on the main thread inside App.init() — before
+        // the first frame — so a cold launch on a fresh install had to:
+        //   · spawn a WKWebView + launch a WebContent process for KaTeX,
+        //   · cold-start the LocalAuthentication XPC daemon (~500 ms),
+        //   · walk Live Activities / ActivityKit on the main thread,
+        // all while the app image (1 GB, 672 pre-signed Mach-O in Toolchain/) is
+        // still being paged in. That is the shape of a launch-time 0x8BADF00D /
+        // jetsam kill. Defer them past first paint and off the critical path; each
+        // one is a pure pre-warm whose only cost of being late is a one-time hitch
+        // the first time the feature is actually used.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            KaTeXRenderer.shared.warmUp()
+            BiometricAuth.prewarm()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            AgentLiveActivityManager.shared.cleanupStaleActivities(source: "DylixApp.init")
+        }
         // Start screen-awake controller — it will observe running tasks
         // + the user's opt-in flag and toggle the idle timer accordingly.
         Task { @MainActor in
@@ -193,6 +211,7 @@ struct DylixApp: App {
         // Cold start only (this init runs once per process) and at background
         // priority: it competes with nothing, and a zombie that survives one
         // extra launch costs nothing.
+        CrashBreadcrumbs.record("launch", detail: "stage=init.done")
         Task.detached(priority: .background) {
             // [T-ios27-scene-create-watchdog] Run the one-shot data migrations
             // that used to sit inside ChatStore's dispatch_once (the part_flags

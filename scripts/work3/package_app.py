@@ -77,11 +77,22 @@ def purge(base):
     for path in sorted(base.rglob("*")):
         if path.is_symlink() or not path.is_file():
             continue
+        rel = path.relative_to(base)
+        in_toolchain = rel.parts[:1] == ("Toolchain",)
         # ldid -s / ldid -S 只认 MH_EXECUTE / MH_DYLIB / MH_BUNDLE：
         # .o、.d、.a（!<arch> magic）会让整包签名报 Unsupported Mach-O type。
+        # 但 Toolchain/ 里的 .a 是设备端链接真正要用的输入（libclang_rt.*.a、
+        # Swift 静态运行库、crtbegin），删了它们设备上的每一次链接都会失败；
+        # 整包 ldid -s 失败已经是可容忍的（下面继续逐文件签名），所以只清理
+        # Toolchain 之外的构建中间产物。
         if path.suffix in (".o", ".d", ".a", ".bc", ".ll"):
+            if in_toolchain and path.suffix in (".a", ".o"):
+                continue
             path.unlink()
             removed += 1
+            continue
+        # 同理：Toolchain 里的 MH_OBJECT / 存根库不能删（同上）。
+        if in_toolchain:
             continue
         filetype = macho_filetype(path)
         if filetype is not None and filetype not in SIGNABLE_FILETYPES:
@@ -159,11 +170,45 @@ def main():
                 os.symlink("../theos-root/usr/bin/perl", helper_perl)
             except OSError:
                 pass
+    # helpers/bash：make 的 $(SHELL)。以前只补 perl，bash 缺失时 make 会在第一条
+    # recipe 上 "not found"，看起来像 Makefile 写错。按 ios-tools → theos-root 顺序补链接。
+    helper_bash = app / "Toolchain/helpers/bash"
+    if not helper_bash.exists():
+        for rel, up in (("ios-tools/usr/bin/bash", "../ios-tools/usr/bin/bash"),
+                        ("theos-root/usr/bin/bash", "../theos-root/usr/bin/bash")):
+            target = app / "Toolchain" / rel
+            if target.exists():
+                try:
+                    os.symlink(up, helper_bash)
+                except OSError:
+                    pass
+                break
+        if not helper_bash.exists():
+            print("warn: 工具链里没有 bash（helpers/ ios-tools/ theos-root/）—— 设备上 make 无法执行 recipe")
 
-    # 1) strip every existing signature (TrollStore's ldid -s expands the blob)
+    # 1) Info.plist 先改再签名。
+    #    以前是「签名全部 Mach-O → 改 Info.plist → 重新 ldid -S 主可执行文件」，
+    #    那次重签会把主二进制的签名区扩容/重写，而 ldid 的签名与 ct_bypass 的
+    #    CoreTrust 伪装签名是两种东西：重签等于把前面对主二进制做的 ct_bypass
+    #    抹掉，装到设备上就会在启动阶段被内核直接拒掉（表现为秒退、无崩溃日志）。
+    #    改成先写完 plist 再签名，全流程只签一次。
+    info_path = app / "Info.plist"
+    if not info_path.is_file():
+        raise SystemExit("missing %s" % info_path)
+    info = plistlib.loads(info_path.read_bytes())
+    info["TSPreAppliedExploitType"] = 2
+    info["CFBundleShortVersionString"] = args.version
+    info["CFBundleVersion"] = str(args.build)
+    if info.get("CFBundleIdentifier") not in (None, args.bundle_id):
+        print("warn: Info.plist CFBundleIdentifier=%s 与 --bundle-id=%s 不一致（保留 plist 值）"
+              % (info.get("CFBundleIdentifier"), args.bundle_id))
+    info_path.write_bytes(plistlib.dumps(info))
+    print("info.plist: TSPreAppliedExploitType=2, version=%s (%s)" % (args.version, args.build))
+
+    # 2) strip every existing signature (TrollStore's ldid -s expands the blob)
     subprocess.run([sys.executable, str(ROOT / "scripts/strip_macho_signatures.py"), str(app)], check=True)
 
-    # 2) sign every Mach-O with the platform entitlements.
+    # 3) sign every Mach-O with the platform entitlements.
     #    整包 `ldid -s` 只是顺手生成 _CodeSignature/CodeResources；包里只要
     #    有一个 ldid 不认的 Mach-O（静态库/调试对象等），它就以
     #    “Unsupported Mach-O type” 整体失败。设备真正需要的是每个 Mach-O
@@ -172,9 +217,19 @@ def main():
     bundle_sign = subprocess.run([ldid, "-s", str(app)], capture_output=True, text=True)
     if bundle_sign.returncode != 0:
         print("warn: ldid -s 整包签名失败（继续逐文件签名）：%s" % (bundle_sign.stderr or bundle_sign.stdout).strip())
-    targets = [q for q in sorted(app.rglob("*"))
-               if q.is_file() and not q.is_symlink() and is_macho(q)]
-    print("mach-o targets: %d" % len(targets), flush=True)
+    targets = []
+    skipped_types = 0
+    for q in sorted(app.rglob("*")):
+        if not q.is_file() or q.is_symlink() or not is_macho(q):
+            continue
+        # 只有 MH_EXECUTE / MH_DYLIB / MH_BUNDLE 才能被 ldid / ct_bypass 签名。
+        # Toolchain 里的 .o（MH_OBJECT）、SDK 存根库等留着给链接器用，不签名。
+        filetype = macho_filetype(q)
+        if filetype is not None and filetype not in SIGNABLE_FILETYPES:
+            skipped_types += 1
+            continue
+        targets.append(q)
+    print("mach-o targets: %d (skip non-signable: %d)" % (len(targets), skipped_types), flush=True)
     sign_failures = []
     for q in targets:
         r = subprocess.run([ldid, "-S" + str(ent), str(q)], capture_output=True, text=True)
@@ -204,19 +259,17 @@ def main():
     if fails:
         raise SystemExit("ct_bypass failed on %d files" % len(fails))
 
-    # 4) TrollStore fast path + version metadata
-    info_path = app / "Info.plist"
-    info = plistlib.loads(info_path.read_bytes())
-    info["TSPreAppliedExploitType"] = 2
-    info["CFBundleShortVersionString"] = args.version
-    info["CFBundleVersion"] = str(args.build)
-    info_path.write_bytes(plistlib.dumps(info))
-    print("info.plist: TSPreAppliedExploitType=2, version=%s (%s)" % (args.version, args.build))
+    # 4) 签名后不要再用 ldid 重签主二进制：
+    #    c原子链是 ldid → ct_bypass。ldid 重签会把整块 LC_CODE_SIGNATURE
+    #    重建成普通 ad-hoc 签名，覆盖掉 ct_bypass 写入的 CoreTrust 伪装签名，
+    #    设备上安装后在启动阶段就被拒（秒退、无崩溃栈）。版本号在第 1 步已经
+    #    写入 Info.plist，这里不再改任何文件。
+    print("sign order: ldid -S → ct_bypass（不再二次 ldid 重签）")
 
-    # 5) re-sign the main bundle after mutating Info.plist
-    subprocess.run([ldid, "-S" + str(ent), str(app / "Workbench")], check=True)
-
-    # 6) IPA
+    # 5) 自检 + IPA
+    info_after = plistlib.loads(info_path.read_bytes())
+    if info_after.get("TSPreAppliedExploitType") != 2 or info_after.get("CFBundleShortVersionString") != args.version:
+        raise SystemExit("Info.plist 版本/TrollStore 标记没有生效")
     out = args.output or str(ROOT / "build" / f"Workbench-{args.version}-build{args.build}-work3-unsigned.ipa")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
         for path in app.rglob("*"):

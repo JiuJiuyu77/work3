@@ -165,8 +165,19 @@ def build(platform, source=None, output=None):
     ninja = shutil.which('ninja')
     if not meson or not ninja: raise SystemExit('Install meson and ninja in your Python environment.')
     builddir = output / 'meson'
+    # [T-ios-jit-emitting] jit_emit=false builds never map executable memory and
+    # can only run AOT images linked into the binary (none are: there is no
+    # aot_*.S / libish_aot.a in this tree), so the guest always falls back to the
+    # gadget interpreter — several times slower than native. Emitting is safe to
+    # *build*: jit_init() maps the region at first use and degrades to gadgets
+    # when the process may not map W^X (no dynamic-codesigning entitlement).
+    # Opt in with DYLIX_ISH_JIT_EMIT=1 once the signing story is verified on a
+    # device; the manifest below records which variant a build produced.
+    jit_emit = os.environ.get('DYLIX_ISH_JIT_EMIT', '0') == '1'
     command = [meson, 'setup', str(builddir), str(source), '--cross-file', str(cross),
-        '-Dguest_arch=arm64', '-Dengine=asbestos', '-Djit=true', '-Djit_emit=false', '-Dc_args=-DDYLIX_EMBEDDED_SANDBOX=1', '--buildtype=release']
+        '-Dguest_arch=arm64', '-Dengine=asbestos', '-Djit=true',
+        '-Djit_emit=%s' % ('true' if jit_emit else 'false'),
+        '-Dc_args=-DDYLIX_EMBEDDED_SANDBOX=1', '--buildtype=release']
     if (builddir / 'build.ninja').exists(): command.append('--reconfigure')
     run(command, env=env)
     run([ninja, '-C', builddir, *LIBS], env=env)
@@ -184,7 +195,7 @@ def build(platform, source=None, output=None):
     libraries = [*LIBS, 'libish_rootfs.a']
     manifest = {'source': 'https://github.com/OpenMinis/ish-arm64', 'revision': REVISION,
         'platform': sdk, 'architecture': 'arm64', 'guest': 'aarch64-linux', 'engine': 'asbestos',
-        'jit': True, 'jitEmit': False, 'target': target, 'sourceDigest': source_digest(source),
+        'jit': True, 'jitEmit': jit_emit, 'target': target, 'sourceDigest': source_digest(source),
         'libraries': {n: hashlib.sha256((output/n).read_bytes()).hexdigest() for n in libraries}}
     (output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(output)

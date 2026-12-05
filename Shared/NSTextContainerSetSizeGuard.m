@@ -51,6 +51,14 @@ static void minis_NSTextContainer_setSize(id self, SEL _cmd, CGSize newSize) {
         return;
     }
 
+    // A subclass that does NOT override setSize: still inherits this IMP (an
+    // inherited method is the same Method, so method_setImplementation on
+    // NSTextContainer also redirects the subclass). It is safe to forward.
+    if (object_getClass(self) != objc_getClass("NSTextContainer")) {
+        ((void (*)(id, SEL, CGSize))gOriginalSetSize)(self, _cmd, newSize);
+        return;
+    }
+
     // Sanitise obviously poisoned sizes that SwiftUI's measure path
     // occasionally leaks through (observed in Dylix-2026-05-22-225827.ips
     // ViewGraphGeometryObservers crash logs: `408 x 1.79e308` from

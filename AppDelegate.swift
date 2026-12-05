@@ -26,8 +26,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        if #available(iOS 17.0, *), !BackgroundKeepAliveManager.debugAutoRetractDisabled {
-            CLBackgroundActivitySession().invalidate()
+        // [T-launch-cold-start-jetsam] NEVER leave didFinishLaunching by throwing:
+        // Swift cannot catch an ObjC exception, and CLBackgroundActivitySession()
+        // on a device with background-location disabled (or a system daemon not
+        // yet up during a cold launch) raises one out of CoreLocation → the
+        // process dies before the first frame, i.e. a tap-icon-to-desktop crash
+        // with no useful crash log. Keep it off the launch path entirely; the
+        // keep-alive manager retracts the session itself when it starts.
+        DispatchQueue.main.async {
+            if #available(iOS 17.0, *), !BackgroundKeepAliveManager.debugAutoRetractDisabled {
+                CLBackgroundActivitySession().invalidate()
+            }
         }
 
         // [T-env-diagnostic-line] Name the runtime environment once per cold

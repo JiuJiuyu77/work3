@@ -33,6 +33,29 @@ static NSDictionary *Branch(uint32_t w,uint64_t pc);
 static double Entropy(NSData *data,NSUInteger offset,NSUInteger length){NSUInteger counts[256]={0};if(!length||offset>data.length||length>data.length-offset)return 0;const uint8_t *p=data.bytes+offset;for(NSUInteger i=0;i<length;i++)counts[p[i]]++;double e=0;for(NSUInteger i=0;i<256;i++)if(counts[i]){double q=(double)counts[i]/length;e-=q*log2(q);}return e;}
 
 // work3：反汇编也走子进程工具链（llvm-mc），不再 dlopen 进程内 libLLVM。
+// 读子进程输出，带总超时。反汇编工具卡住（大二进制、损坏输入）时，
+// 以前这里是阻塞 read，调用线程会一直挂到 App 被杀；超时后 SIGKILL 并返回已读部分。
+static NSData *TFReadTimed(int fd, pid_t pid, int timeoutSeconds) {
+    NSMutableData *out = [NSMutableData data];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:(NSTimeInterval)timeoutSeconds];
+    char buf[4096];
+    for (;;) {
+        fd_set set; FD_ZERO(&set); FD_SET(fd, &set);
+        NSTimeInterval remain = [deadline timeIntervalSinceNow];
+        if (remain <= 0) { kill(pid, SIGKILL); break; }
+        struct timeval tv;
+        tv.tv_sec = (time_t)remain;
+        tv.tv_usec = (suseconds_t)((remain - (NSTimeInterval)tv.tv_sec) * 1e6);
+        int ready = select(fd + 1, &set, NULL, NULL, &tv);
+        if (ready < 0) { if (errno == EINTR) continue; break; }
+        if (ready == 0) continue;
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        [out appendBytes:buf length:(NSUInteger)n];
+    }
+    return out;
+}
+
 static NSString *TFToolchainRoot(void){
  NSMutableArray<NSString *> *candidates=[NSMutableArray arrayWithObject:[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Toolchain"]];
  NSString *docs=NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES).firstObject;
@@ -56,11 +79,21 @@ static NSArray<NSString *> *TFLLVMMCDisassemble(NSData *bytes,NSError **error){
  posix_spawn_file_actions_adddup2(&actions,fds[1],STDOUT_FILENO);
  posix_spawn_file_actions_adddup2(&actions,fds[1],STDERR_FILENO);
  char *argv[]={(char *)mc.fileSystemRepresentation,"-disassemble","-triple=arm64-apple-ios",(char *)tmp.fileSystemRepresentation,NULL};
- extern char **environ;pid_t pid=0;int spawnStatus=posix_spawn(&pid,mc.fileSystemRepresentation,&actions,NULL,argv,environ);
+ if(fds[1]>STDERR_FILENO)posix_spawn_file_actions_addclose(&actions,fds[1]);
+ posix_spawnattr_t attr;posix_spawnattr_init(&attr);
+ short aflags=0;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+ aflags|=POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+#ifdef POSIX_SPAWN_SETPGROUP
+ if(posix_spawnattr_setpgroup(&attr,0)==0)aflags|=POSIX_SPAWN_SETPGROUP;
+#endif
+ posix_spawnattr_setflags(&attr,aflags);
+ extern char **environ;pid_t pid=0;int spawnStatus=posix_spawn(&pid,mc.fileSystemRepresentation,&actions,&attr,argv,environ);
+ posix_spawnattr_destroy(&attr);
  posix_spawn_file_actions_destroy(&actions);close(fds[1]);
  if(spawnStatus!=0){close(fds[0]);[[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];if(error)*error=[NSError errorWithDomain:@"Dylix.Tools" code:spawnStatus userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"无法启动 llvm-mc（%d）",spawnStatus]}];return nil;}
- NSMutableData *out=[NSMutableData data];char buf[4096];ssize_t n;
- while((n=read(fds[0],buf,sizeof(buf)))>0)[out appendBytes:buf length:(NSUInteger)n];
+ NSMutableData *out=[TFReadTimed(fds[0],pid,90) mutableCopy];
  close(fds[0]);int st=0;while(waitpid(pid,&st,0)==-1&&errno==EINTR){}
  [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
  NSString *text=[[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding]?:@"";
@@ -101,10 +134,21 @@ static NSArray<NSString *> *TFOToolInstructions(NSData *slice,uint64_t startAddr
  posix_spawn_file_actions_adddup2(&actions,fds[1],STDOUT_FILENO);
  posix_spawn_file_actions_adddup2(&actions,fds[1],STDERR_FILENO);
  char *argv[]={(char *)otool.fileSystemRepresentation,"-tvV",(char *)tmp.fileSystemRepresentation,NULL};
- extern char **environ;pid_t pid=0;int spawnStatus=posix_spawn(&pid,otool.fileSystemRepresentation,&actions,NULL,argv,environ);
+ if(fds[1]>STDERR_FILENO)posix_spawn_file_actions_addclose(&actions,fds[1]);
+ posix_spawnattr_t attr;posix_spawnattr_init(&attr);
+ short aflags=0;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+ aflags|=POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+#ifdef POSIX_SPAWN_SETPGROUP
+ if(posix_spawnattr_setpgroup(&attr,0)==0)aflags|=POSIX_SPAWN_SETPGROUP;
+#endif
+ posix_spawnattr_setflags(&attr,aflags);
+ extern char **environ;pid_t pid=0;int spawnStatus=posix_spawn(&pid,otool.fileSystemRepresentation,&actions,&attr,argv,environ);
+ posix_spawnattr_destroy(&attr);
  posix_spawn_file_actions_destroy(&actions);close(fds[1]);
  if(spawnStatus!=0){close(fds[0]);[[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];if(error)*error=[NSError errorWithDomain:@"Dylix.Tools" code:spawnStatus userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"无法启动 otool（%d）",spawnStatus]}];return nil;}
- NSMutableData *out=[NSMutableData data];char buf[4096];ssize_t n;while((n=read(fds[0],buf,sizeof(buf)))>0)[out appendBytes:buf length:(NSUInteger)n];
+ NSMutableData *out=[TFReadTimed(fds[0],pid,90) mutableCopy];
  close(fds[0]);int st=0;while(waitpid(pid,&st,0)==-1&&errno==EINTR){}
  [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
  NSString *text=[[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding]?:@"";

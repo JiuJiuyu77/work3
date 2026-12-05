@@ -460,6 +460,16 @@ struct AOJITRuntimeStatus {
     var accepted: Set<String> = []
     var hits: [String: Coverage] = [:]
     var abi: String?
+    /// [T-aojit-build-truth] The runtime's own statement about what this binary
+    /// can do ("runtime JIT not compiled in (jit_emit=false) — AOT images only").
+    var buildNote: String?
+    /// How many AOT images are actually linked into this binary. Zero means the
+    /// toggle can never speed anything up: there is no image to install blocks
+    /// from, and without jit_emit there is no translator either.
+    var imagesRegistered: Int = 0
+
+    /// Whether switching AOJIT on can change anything at all in this build.
+    var isEffective: Bool { imagesRegistered > 0 || (buildNote?.contains("jit_emit=true") ?? false) }
 
     /// Totals over every module file the image serves: the recorded file and
     /// any other version in its family (reported under its own real path).
@@ -472,6 +482,11 @@ struct AOJITRuntimeStatus {
     init(report: String) {
         for raw in report.split(separator: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("build: ") { buildNote = String(line.dropFirst(7)) }
+            if line.hasPrefix("aot images registered: "),
+               let n = Int(line.dropFirst("aot images registered: ".count).prefix { $0.isNumber }) {
+                imagesRegistered = n
+            }
             if let r = line.range(of: "(abi ") {
                 abi = String(line[r.upperBound...].prefix { $0 != ")" })
             }
@@ -626,6 +641,17 @@ struct AOJITSettingsSection: View {
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Runs JIT code recorded and compiled ahead of time for the libraries below, instead of emulating them instruction by instruction. Shell pipelines typically run 2–4× faster. Applies to commands started after switching.")
+                // [T-aojit-build-truth] The switch only means something when the
+                // runtime can execute native code at all: either this binary
+                // links an AOT image, or it was built with jit_emit=true. The
+                // runtime reports both (`/proc/ish/jit`), so say it instead of
+                // promising 2–4× on a build that emulates everything.
+                if model.runtime.buildNote != nil, !model.runtime.isEffective {
+                    Text(verbatim: model.runtime.buildNote ?? "")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Text("This build has no AOT image and no runtime translator, so the Shell emulates every instruction regardless of this switch.")
+                        .font(.caption2).foregroundStyle(.orange)
+                }
                 // [T-aojit-family]
                 Text("Each library has one image, recorded from the build listed: that build runs at full speed. Other versions of the same library still run the code that did not change from the image and emulate the rest, so they get part of the gain.")
                 if !model.enabled {
@@ -633,7 +659,9 @@ struct AOJITSettingsSection: View {
                 }
             }
         }
-        .onAppear { if model.enabled { model.refresh() } }
+        // Refresh even when the switch is off: the footer's build-truth line
+        // needs the runtime report to say "this build cannot run AOT at all".
+        .onAppear { model.refresh() }
         // [T-aojit-fix-confirm] Fix runs `apk add <pkg>=<version>` in the
         // user's container, which can replace (even downgrade) an installed
         // package. Say exactly what will be installed and let the user confirm.

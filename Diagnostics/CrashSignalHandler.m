@@ -6,6 +6,7 @@
 #import <fcntl.h>
 #import <pthread.h>
 #import <signal.h>
+#import <stdlib.h>
 #import <string.h>
 #import <sys/time.h>
 #import <unistd.h>
@@ -344,11 +345,30 @@ static void uncaught_exception_handler(NSException *exception) {
     // which lets ReportCrash (Mach exception port) capture the crash normally.
     // iSH's JIT handler is installed later on top of these and chains back
     // through minis_crash_signal_record() for threads it does not own.
+    //
+    // [T-crash-signal-altstack] SA_ONSTACK + a dedicated sigaltstack: the JIT
+    // crash class is a STACK OVERFLOW (deep C++ recursion pokes the guard page
+    // and raises SIGSEGV/SIGBUS). Without an alternate stack our handler runs on
+    // the already-exhausted stack, faults again, and the process dies silently
+    // with no "last_crash_context.txt" — which looks exactly like a plain
+    // instant quit. Allocate 256 KB once; the handler is written async-signal-safe.
+    static BOOL altstackReady = NO;
+    if (!altstackReady) {
+        size_t altSize = 256 * 1024;
+        void *alt = malloc(altSize);
+        if (alt) {
+            stack_t ss = {0};
+            ss.ss_sp = alt;
+            ss.ss_size = altSize;
+            ss.ss_flags = 0;
+            altstackReady = (sigaltstack(&ss, NULL) == 0);
+        }
+    }
     int signals[] = { SIGABRT, SIGSEGV, SIGBUS, SIGTRAP, SIGFPE, SIGILL };
     for (int i = 0; i < 6; i++) {
         struct sigaction action = {0};
         action.sa_sigaction = crash_signal_handler;
-        action.sa_flags = SA_SIGINFO;
+        action.sa_flags = SA_SIGINFO | (altstackReady ? SA_ONSTACK : 0);
         sigemptyset(&action.sa_mask);
         sigaction(signals[i], &action, NULL);
     }

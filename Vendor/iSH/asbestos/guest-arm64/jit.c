@@ -84,25 +84,37 @@ static _Atomic uint64_t st_find_ticks;   // jit_ticks() spent in aot_lookup()
 static uint8_t *region;   // executable view
 static intptr_t rw_delta; // writable view - executable view
 static bool dual_map;
+#ifndef ISH_JIT_NO_EMIT
+static const char *region_error;   // why map_dual()/map_jit() failed (diagnostics)
+#endif
 static _Atomic size_t region_used;
 static _Atomic bool region_full;   // an allocation failed: what came after runs as gadgets
 
 #ifndef ISH_JIT_NO_EMIT   // AOT-only builds never map executable memory
 static bool map_dual(void) {
     void *rw = mmap(NULL, REGION_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (rw == MAP_FAILED)
+    if (rw == MAP_FAILED) {
+        region_error = "mmap(RW) failed";
         return false;
+    }
     vm_address_t rx = 0;
     vm_prot_t cur, max;
     kern_return_t kr = vm_remap(mach_task_self(), &rx, REGION_SIZE, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
                                 (vm_address_t) rw, false, &cur, &max, VM_INHERIT_NONE);
     if (kr != KERN_SUCCESS) {
         munmap(rw, REGION_SIZE);
+        region_error = "vm_remap failed";
         return false;
     }
     if (mprotect((void *) rx, REGION_SIZE, PROT_READ | PROT_EXEC) != 0) {
         munmap((void *) rx, REGION_SIZE);
         munmap(rw, REGION_SIZE);
+        // The one iOS actually hits: W^X is enforced unless the process is
+        // entitled (com.apple.private.cs.allow-jit / dynamic-codesigning) or
+        // debugged. Reported instead of silently falling back to AOT.
+        region_error = (errno == EACCES || errno == EPERM)
+            ? "mprotect(RX) denied — missing JIT entitlement (TrollStore platform-application or get-task-allow + debugger)"
+            : "mprotect(RX) failed";
         return false;
     }
     region = (uint8_t *) rx;
@@ -127,6 +139,10 @@ static bool map_jit(void) {
 #endif
 
 static uint8_t *region_alloc(size_t bytes) {
+    // AOT-only builds never map a region: guard instead of doing pointer
+    // arithmetic on NULL (an image installed without a region must not write).
+    if (!region)
+        return NULL;
     size_t off = atomic_fetch_add(&region_used, (bytes + 15) & ~(size_t) 15);
     if (off + bytes > REGION_SIZE) {
         region_full = true;
@@ -3371,6 +3387,16 @@ int jit_control(const char *cmd, size_t len) {
 size_t jit_describe(char *buf, size_t size) {
     size_t n = 0;
 #define OUT(...) do { if (n < size) n += (size_t) snprintf(buf + n, size - n, __VA_ARGS__); } while (0)
+#ifdef ISH_JIT_NO_EMIT
+    // The build itself has no runtime translator. Say so first: otherwise
+    // "mode: off (gadgets only)" looks like a configuration mistake when it is
+    // in fact what this binary can do, and the AOJIT page's coverage numbers
+    // look like a broken image instead of "no image is linked in".
+    OUT("build: runtime JIT not compiled in (jit_emit=false) — AOT images only\n");
+#else
+    OUT("build: runtime JIT compiled in (jit_emit=true)\n");
+#endif
+    OUT("aot images registered: %u (linked into this binary)\n", aot_nregistered);
     const char *mode = !jit_on ? "off (gadgets only)" :
                        aot_only ? "AOT images only (no executable memory)" :
                        pic_on ? "JIT, position-independent" : "JIT";
@@ -3470,8 +3496,13 @@ static void jit_init(void) {
 #endif
     bool have_images = aot_nregistered > 0;
     if (!have_region && !have_images) {
-        fprintf(stderr, "⚠️  JIT: no executable code region (%s), running gadgets only\n",
-                dual ? "dual mapping" : "MAP_JIT");
+#ifdef ISH_JIT_NO_EMIT
+        fprintf(stderr, "⚠️  JIT: no exec region in this build (jit_emit=false) and no AOT image linked, "
+                        "running gadgets only\n");
+#else
+        fprintf(stderr, "⚠️  JIT: no executable code region (%s: %s), running gadgets only\n",
+                dual ? "dual mapping" : "MAP_JIT", region_error ? region_error : "unknown");
+#endif
         return;
     }
     link_off = env_off("ISH_JIT_LINK");

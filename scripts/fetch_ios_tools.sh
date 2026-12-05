@@ -40,7 +40,9 @@ PY
 fetch_index || { echo "warn: Procursus 索引不可达，跳过 iOS 工具更新"; exit 0; }
 
 # 包名 → 需要从包里取出的路径
-want="perl make dpkg cctools tapi llvm coreutils gawk sed findutils grep tar gzip xz-utils"
+# bash 必需：GNU make 用 $(SHELL) 跑每一条 recipe，而 iOS 上没有 /bin/sh。
+# 引擎会去 helpers/bash、ios-tools/usr/bin/bash、theos-root/usr/bin/bash 依次找。
+want="perl make bash dpkg cctools tapi llvm coreutils gawk sed findutils grep tar gzip xz-utils"
 for pkg in $want; do
   entry="$(awk -v p="$pkg" '
     BEGIN{RS="";FS="\n"}

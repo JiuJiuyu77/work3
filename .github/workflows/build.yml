@@ -158,6 +158,11 @@ jobs:
           unzip -l build/*.ipa | grep -q 'Payload/Workbench.app/Toolchain/theos-full/makefiles/common.mk'
           unzip -l build/*.ipa | grep -q 'Payload/Workbench.app/Toolchain/ollvm/bin/clang'
           unzip -l build/*.ipa | grep -q 'Payload/Workbench.app/Toolchain/swift-toolchain/usr/bin/swiftc'
+          # 启动期必查：bash 是 make 的 $(SHELL)，缺了设备上第一条 recipe 就 not found
+          unzip -l build/*.ipa | grep -q 'Payload/Workbench.app/Toolchain/helpers/bash\|Payload/Workbench.app/Toolchain/ios-tools/usr/bin/bash'
+          # 签名顺序：ldid -S 之后必须再跑 ct_bypass，否则 TrollStore
+          # (TSPreAppliedExploitType=2) 装完启动即退。这里直接验 CMS blob。
+          python3 scripts/work3/verify_app.py build/dd/Build/Products/Release-iphoneos/Workbench.app --require-cms
           unzip -l build/*.ipa | tail -1
 
       - name: 上传产物

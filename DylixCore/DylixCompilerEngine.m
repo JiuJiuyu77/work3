@@ -28,6 +28,7 @@
 #import <stdlib.h>
 #import <stdarg.h>
 #import <stdio.h>
+#import <time.h>
 
 extern char **environ;
 
@@ -91,6 +92,27 @@ static void DXLogLine(FILE *log, NSString *line) {
 /// 运行一个可执行文件并把 stdout/stderr 合并写进 log。
 /// isCancelled 每 0.2 秒轮询一次，命中后先 SIGTERM，2 秒后 SIGKILL。
 /// 返回 waitpid 的退出码；启动失败返回 -1 并给出 launchError。
+/// 子进程可执行性预检。
+/// iOS 上 exec 一个 `#!` 脚本一定失败（沙盒里没有 /bin/sh），而 Theos 运行时里
+/// 混着 shell 脚本（wrap 工具）。提前按 Mach-O magic 判断并给出可读错误，
+/// 比让 posix_spawn 报 ENOEXEC 好定位。
+static NSString *DXExecutableRejection(NSString *path) {
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!handle) return @"文件无法打开";
+    NSData *head = [handle readDataOfLength:4];
+    [handle closeFile];
+    if (head.length < 4) return @"文件过短，不是可执行文件";
+    const uint8_t *b = head.bytes;
+    BOOL machO = (b[0] == 0xcf && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe) ||
+                 (b[0] == 0xce && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe) ||
+                 (b[0] == 0xca && b[1] == 0xfe && b[2] == 0xba && b[3] == 0xbe);
+    if (machO) return nil;
+    if (b[0] == '#' && b[1] == '!') {
+        return @"这是 `#!` 脚本；iOS 沙盒里没有可用的 /bin/sh，不能直接 exec（需要换成 Mach-O 或由 helpers/bash 执行）";
+    }
+    return @"不是 Mach-O（脚本/文本/静态库都不能在 iOS 上直接 exec）";
+}
+
 static int DXRunProcess(NSString *executable,
                         NSArray<NSString *> *arguments,
                         NSDictionary<NSString *, NSString *> *environment,
@@ -103,6 +125,12 @@ static int DXRunProcess(NSString *executable,
     if (!executable.length || ![[NSFileManager defaultManager] isExecutableFileAtPath:executable]) {
         if (launchError) *launchError = [NSError errorWithDomain:@"Dylix.Build" code:127 userInfo:@{NSLocalizedDescriptionKey:
             [NSString stringWithFormat:@"找不到可执行的工具：%@", executable ?: @"(nil)"]}];
+        return -1;
+    }
+    NSString *rejection = DXExecutableRejection(executable);
+    if (rejection) {
+        if (launchError) *launchError = [NSError errorWithDomain:@"Dylix.Build" code:126 userInfo:@{NSLocalizedDescriptionKey:
+            [NSString stringWithFormat:@"%@ 不能执行：%@", executable.lastPathComponent, rejection]}];
         return -1;
     }
 
@@ -140,9 +168,39 @@ static int DXRunProcess(NSString *executable,
     posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
     posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+    // dup2 之后原写端还留在子进程 fd 表里；不关掉的话，孙进程（make → clang）
+    // 之外还会有一份多余的写端，父进程的 EOF 判定就永远等不到。
+    // fds[1] 若恰好是 0/1/2（调用方关过标准 fd），这里不能关，否则会把刚
+    // dup2 出来的 stdout 关掉。
+    if (fds[1] > STDERR_FILENO) posix_spawn_file_actions_addclose(&actions, fds[1]);
+    // 真正让 workingDirectory 生效：以前这个参数被完全忽略，全部子进程都跑在
+    // App 的 cwd（`/`）里，Theos 的 perl/logos、ldid、dpkg-deb 一碰相对路径就出错。
+    if (workingDirectory.length) {
+        const char *dir = workingDirectory.fileSystemRepresentation;
+        if (posix_spawn_file_actions_addchdir_np(&actions, dir) != 0 && log) {
+            DXLogLine(log, [NSString stringWithFormat:@"[warn] 无法设置子进程工作目录：%@", workingDirectory]);
+        }
+    }
+
+    // spawn 属性：
+    //  · CLOEXEC_DEFAULT：只保留上面 dup2 出来的 0/1/2，App 的 sqlite / socket /
+    //    mmap fd 一个都不外泄（否则子进程会持有数据库与网络句柄）。
+    //  · SETPGROUP(0)：子进程自成进程组，取消时可整组杀掉（以前只杀 make，
+    //    make 派生的 clang/ld 会变成孤儿继续吃 CPU）。
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    short spawnFlags = 0;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    spawnFlags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+#ifdef POSIX_SPAWN_SETPGROUP
+    if (posix_spawnattr_setpgroup(&attributes, 0) == 0) spawnFlags |= POSIX_SPAWN_SETPGROUP;
+#endif
+    posix_spawnattr_setflags(&attributes, spawnFlags);
 
     pid_t pid = 0;
-    int spawnStatus = posix_spawn(&pid, executable.fileSystemRepresentation, &actions, NULL, argv, envp);
+    int spawnStatus = posix_spawn(&pid, executable.fileSystemRepresentation, &actions, &attributes, argv, envp);
+    posix_spawnattr_destroy(&attributes);
     posix_spawn_file_actions_destroy(&actions);
     close(fds[1]);
     for (NSUInteger i = 0; i < all.count; i++) free(argv[i]);
@@ -151,9 +209,14 @@ static int DXRunProcess(NSString *executable,
 
     if (spawnStatus != 0) {
         close(fds[0]);
+        NSString *hint = (spawnStatus == EPERM || spawnStatus == EACCES)
+            ? @"（权限被拒：确认包内可执行文件已用平台 entitlements 签名，且 App 由 TrollStore/越狱环境安装）"
+            : @"";
         if (launchError) *launchError = [NSError errorWithDomain:NSPOSIXErrorDomain code:spawnStatus
-            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"无法启动 %@（posix_spawn %d：%@）",
-                executable.lastPathComponent, spawnStatus, strerror(spawnStatus)]}];
+            userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"无法启动 %@（posix_spawn %d：%@）%@",
+                executable.lastPathComponent, spawnStatus, strerror(spawnStatus), hint]}];
+        if (log) DXLogLine(log, [NSString stringWithFormat:@"[spawn] %@ 失败 status=%d errno=%d %s uid=%u",
+            executable, spawnStatus, errno, strerror(spawnStatus), (unsigned)getuid()]);
         return -1;
     }
 
@@ -192,11 +255,14 @@ static int DXRunProcess(NSString *executable,
 
         if (isCancelled && isCancelled()) {
             if (!signalled) {
+                // 负 pid = 整个进程组（make 派生出来的 clang / ld 一起收）
+                kill(-pid, SIGTERM);
                 kill(pid, SIGTERM);
                 signalled = YES;
                 termAt = [NSDate date];
-                DXLogLine(log, @"\n[取消] 已向 make 发送 SIGTERM，等待退出…");
+                DXLogLine(log, @"\n[取消] 已向构建进程组发送 SIGTERM，等待退出…");
             } else if (termAt && -[termAt timeIntervalSinceNow] > 2.0) {
+                kill(-pid, SIGKILL);
                 kill(pid, SIGKILL);
                 DXLogLine(log, @"[取消] SIGTERM 超时，已发送 SIGKILL");
             }
@@ -205,10 +271,22 @@ static int DXRunProcess(NSString *executable,
         int status = 0;
         pid_t waited = waitpid(pid, &status, WNOHANG);
         if (waited == pid) {
-            // 压干管道
-            while ((ready = (int)read(fds[0], buffer, sizeof(buffer))) > 0) {
-                NSString *chunk = [[NSString alloc] initWithBytes:buffer length:(NSUInteger)ready encoding:NSUTF8StringEncoding] ?: @"";
-                for (NSString *line in [chunk componentsSeparatedByString:@"\n"]) DXLogLine(log, line);
+            // 压干管道：写端可能被孙进程继承着，绝不能在这里无限阻塞。
+            // 改成非阻塞读 + 2 秒上限，读不完就放弃（日志已落盘）。
+            int flags = fcntl(fds[0], F_GETFL, 0);
+            if (flags >= 0) fcntl(fds[0], F_SETFL, flags | O_NONBLOCK);
+            NSDate *drainDeadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+            while ([drainDeadline timeIntervalSinceNow] > 0) {
+                ssize_t got = read(fds[0], buffer, sizeof(buffer));
+                if (got > 0) {
+                    NSString *chunk = [[NSString alloc] initWithBytes:buffer length:(NSUInteger)got encoding:NSUTF8StringEncoding] ?: @"";
+                    for (NSString *line in [chunk componentsSeparatedByString:@"\n"]) DXLogLine(log, line);
+                    continue;
+                }
+                if (got == 0) break;                  // EOF
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+                struct timespec pause = {0, 20 * 1000 * 1000};  // 20ms
+                nanosleep(&pause, NULL);
             }
             close(fds[0]);
             if (WIFEXITED(status)) return WEXITSTATUS(status);
@@ -240,8 +318,23 @@ static NSString *DXExistingToolchainRoot(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     for (NSString *root in candidates) {
         NSString *makefile = [root stringByAppendingPathComponent:@"theos-full/makefiles/common.mk"];
-        NSString *make = [root stringByAppendingPathComponent:@"theos-root/usr/bin/make"];
-        if ([fm fileExistsAtPath:makefile] && ([fm fileExistsAtPath:make] || [fm isExecutableFileAtPath:make])) return root;
+        if (![fm fileExistsAtPath:makefile]) continue;
+        // make 可能来自 theos-root（本仓库 CI）或 ios-tools（Procursus 工具）。
+        // 以前只认 theos-root/usr/bin/make，布局一换就整体报“没有工具链”。
+        for (NSString *rel in @[@"theos-root/usr/bin/make", @"ios-tools/usr/bin/make",
+                                @"theos-root/bin/make", @"ios-tools/bin/make"]) {
+            if ([fm isExecutableFileAtPath:[root stringByAppendingPathComponent:rel]]) return root;
+        }
+    }
+    return nil;
+}
+
+/// 在工具链里按顺序找第一个可执行文件；找不到返回 nil。
+static NSString *DXFindTool(NSString *toolchain, NSArray<NSString *> *relatives) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *rel in relatives) {
+        NSString *path = [toolchain stringByAppendingPathComponent:rel];
+        if ([fm isExecutableFileAtPath:path]) return path;
     }
     return nil;
 }
@@ -358,7 +451,14 @@ static NSString *DXSelectSDK(NSArray<NSString *> *sdks, NSString *requested) {
     NSString *existingDYLD = env[@"DYLD_LIBRARY_PATH"];
     if (existingLD.length) [libs addObject:existingLD];
     env[@"LD_LIBRARY_PATH"] = [libs componentsJoinedByString:@":"];
-    env[@"DYLD_LIBRARY_PATH"] = [[libs arrayByAddingObject:existingDYLD ?: @""] componentsJoinedByString:@":"];
+    // 注意：不能无条件追加空串。componentsJoinedByString 会在末尾留下一个
+    // ':'，而 dyld 把空段当作「当前目录」——子进程会先到工作目录里找 libz 之类
+    // 的同名库，链接期偶发加载到错误产物。
+    if (existingDYLD.length) {
+        env[@"DYLD_LIBRARY_PATH"] = [[libs arrayByAddingObject:existingDYLD] componentsJoinedByString:@":"];
+    } else {
+        env[@"DYLD_LIBRARY_PATH"] = [libs componentsJoinedByString:@":"];
+    }
     env[@"PERL5LIB"] = [NSString stringWithFormat:@"%@:%@",
         [toolchain stringByAppendingPathComponent:@"theos-root/usr/lib/perl5"],
         [toolchain stringByAppendingPathComponent:@"theos-root/lib/perl5"]];
@@ -553,6 +653,30 @@ static BOOL DXCopyProject(NSString *source, NSString *destination, NSError **err
         }
         NSString *theos = DXTheosRoot(toolchain);
         NSArray<NSString *> *sdks = DXSDKDirectories(toolchain, theos);
+        // [T-build-env-audit] Parent-process audit goes into build.log, not the
+        // console: when a spawn is refused, the first question is always "what
+        // uid/entitlement is the parent running with, and does that toolchain
+        // live under the app bundle (exec allowed) or the data container (exec
+        // only with platform-application / TrollStore)?".
+        {
+            NSString *bundlePath = NSBundle.mainBundle.bundlePath;
+            BOOL inBundle = [toolchain hasPrefix:bundlePath];
+            // 沙盒探测：能读到容器外的 /var/mobile 目录，说明进程拿到了
+            // no-sandbox（TrollStore 的 platform-application 签名就是这样）；
+            // 读不到则 spawn 出去的子进程大概率会 EPERM —— 这一行是排查
+            // "工具链都在、就是一编译就失败" 的第一条证据。
+            BOOL outsideSandbox = access("/var/mobile/Library/Preferences", R_OK) == 0;
+            BOOL rootOwned = getuid() == 0;
+            DXLog(log, @"parent: uid=%u euid=%u pid=%d root=%d no-sandbox=%d bundle=%@ toolchain=%@ (%@)\n",
+                  (unsigned)getuid(), (unsigned)geteuid(), (int)getpid(),
+                  rootOwned ? 1 : 0, outsideSandbox ? 1 : 0,
+                  bundlePath.lastPathComponent, toolchain.lastPathComponent,
+                  inBundle ? @"app bundle" : @"data container → exec needs platform-application");
+            if (!outsideSandbox) {
+                DXLog(log, @"[warn] 进程看起来仍在沙盒里：子进程 exec 与 rootfs 外的读写可能被拒。"
+                            "work3 需要 TrollStore（TSPreAppliedExploitType=2）或越狱环境安装。\n");
+            }
+        }
         NSString *requestedSDK = [config[@"sdkVersion"] isKindOfClass:NSString.class]
             ? config[@"sdkVersion"]
             : ([[NSUserDefaults standardUserDefaults] stringForKey:@"StudioSDKVersion"] ?: @"16.5");
@@ -578,12 +702,23 @@ static BOOL DXCopyProject(NSString *source, NSString *destination, NSError **err
               toolchain.UTF8String, theos.UTF8String, sdk.lastPathComponent.UTF8String, sdkVersion.UTF8String,
               cpu.UTF8String, minimum.UTF8String, primaryScheme.UTF8String);
         NSDictionary *env = [self environmentForToolchain:toolchain theos:theos sdk:sdk];
-        NSString *bash = [toolchain stringByAppendingPathComponent:@"helpers/bash"];
-        if (![[NSFileManager defaultManager] isExecutableFileAtPath:bash])
-            bash = [toolchain stringByAppendingPathComponent:@"theos-root/usr/bin/bash"];
-        if (![[NSFileManager defaultManager] isExecutableFileAtPath:bash]) bash = @"/bin/bash";
-        NSString *make = [toolchain stringByAppendingPathComponent:@"theos-root/usr/bin/make"];
-        if (![[NSFileManager defaultManager] isExecutableFileAtPath:make]) make = @"/usr/bin/make";
+        // SHELL 必须是真实存在的 shell：GNU make 用它跑每一条 recipe。
+        // iOS 上没有 /bin/sh、也没有 /bin/bash，所以只能从工具链里取。
+        NSString *bash = DXFindTool(toolchain, @[@"helpers/bash",
+                                                @"ios-tools/usr/bin/bash",
+                                                @"theos-root/usr/bin/bash",
+                                                @"theos-root/bin/bash"]);
+        if (!bash) bash = @"/bin/sh";
+        NSString *make = DXFindTool(toolchain, @[@"theos-root/usr/bin/make", @"ios-tools/usr/bin/make",
+                                                 @"theos-root/bin/make", @"ios-tools/bin/make"]);
+        if (!make) make = @"/usr/bin/make";
+        // 工具链到位与否一次写清楚：以前 make/ldid 缺失时只会在 make 的第一条
+        // recipe 里冒一句 "No such file"，看不出是安装包不完整还是路径找错。
+        DXLog(log, @"tools: make=%@ bash=%@ ldid=%@ perl=%@ dpkg-deb=%@\n",
+              make.lastPathComponent, bash.lastPathComponent,
+              DXFindTool(toolchain, @[@"theos-root/usr/bin/ldid", @"ios-tools/usr/bin/ldid"]) ?: @"(缺)",
+              DXFindTool(toolchain, @[@"helpers/perl", @"ios-tools/usr/bin/perl", @"theos-root/usr/bin/perl"]) ?: @"(缺)",
+              DXFindTool(toolchain, @[@"ios-tools/usr/bin/dpkg-deb", @"theos-root/usr/bin/dpkg-deb"]) ?: @"(缺)");
 
         [self progress:@"复制工程到构建目录…" fraction:0.05];
 
@@ -676,8 +811,8 @@ static BOOL DXCopyProject(NSString *source, NSString *destination, NSError **err
 
         if (overall && builtDylib.length) {
             // 5) 补 ad-hoc 签名
-            NSString *ldid = [toolchain stringByAppendingPathComponent:@"theos-root/usr/bin/ldid"];
-            if ([[NSFileManager defaultManager] isExecutableFileAtPath:ldid] && !self.cancelRequested) {
+            NSString *ldid = DXFindTool(toolchain, @[@"theos-root/usr/bin/ldid", @"ios-tools/usr/bin/ldid"]);
+            if (ldid && !self.cancelRequested) {
                 [self progress:@"签名动态库（ldid -S）…" fraction:0.35];
                 NSMutableString *tail = [NSMutableString string];
                 int rc = DXRunProcess(ldid, @[@"-S", builtDylib], env, work.stringByDeletingLastPathComponent, log,
