@@ -175,7 +175,11 @@ jobs:
 
       - name: 失败时打印日志
         if: failure()
-        run: tail -120 /tmp/xcodebuild.log || true
+        run: |
+          # 先打所有 error: 行（tail -120 只留最后 120 行，前面的错误会被切掉）
+          grep -nE '(: (error|fatal error):|error: )' /tmp/xcodebuild.log | head -60 || true
+          echo '--- tail ---'
+          tail -120 /tmp/xcodebuild.log || true
 
   release:
     needs: build

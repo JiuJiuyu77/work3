@@ -212,11 +212,13 @@ static int DXRunProcess(NSString *executable,
         NSString *hint = (spawnStatus == EPERM || spawnStatus == EACCES)
             ? @"（权限被拒：确认包内可执行文件已用平台 entitlements 签名，且 App 由 TrollStore/越狱环境安装）"
             : @"";
+        // strerror() 是 C 字符串：%@ 接 char* 在 -Werror 下会直接编不过，统一转成 NSString。
+        NSString *errText = [NSString stringWithUTF8String:strerror(spawnStatus)] ?: @"unknown";
         if (launchError) *launchError = [NSError errorWithDomain:NSPOSIXErrorDomain code:spawnStatus
             userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"无法启动 %@（posix_spawn %d：%@）%@",
-                executable.lastPathComponent, spawnStatus, strerror(spawnStatus), hint]}];
-        if (log) DXLogLine(log, [NSString stringWithFormat:@"[spawn] %@ 失败 status=%d errno=%d %s uid=%u",
-            executable, spawnStatus, errno, strerror(spawnStatus), (unsigned)getuid()]);
+                executable.lastPathComponent, spawnStatus, errText, hint]}];
+        if (log) DXLogLine(log, [NSString stringWithFormat:@"[spawn] %@ 失败 status=%d errno=%d %@ uid=%u",
+            executable, spawnStatus, errno, errText, (unsigned)getuid()]);
         return -1;
     }
 
