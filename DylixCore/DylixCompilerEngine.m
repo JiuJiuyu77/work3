@@ -18,6 +18,7 @@
 #import "PackageLinking.h"
 
 #import <spawn.h>
+#import <TargetConditionals.h>
 #import <sys/wait.h>
 #import <sys/select.h>
 #import <signal.h>
@@ -175,11 +176,25 @@ static int DXRunProcess(NSString *executable,
     if (fds[1] > STDERR_FILENO) posix_spawn_file_actions_addclose(&actions, fds[1]);
     // 真正让 workingDirectory 生效：以前这个参数被完全忽略，全部子进程都跑在
     // App 的 cwd（`/`）里，Theos 的 perl/logos、ldid、dpkg-deb 一碰相对路径就出错。
+    //
+    // iOS 没有 posix_spawn_file_actions_addchdir_np（SDK 标 not available on iOS），
+    // 只有 macOS 有。所以这里按平台分支：macOS 用它；iOS 上退回
+    // "把 cwd 改成绝对路径 + 让所有调用方传绝对路径"（make 本来就吃 -C）。
     if (workingDirectory.length) {
+#if TARGET_OS_OSX
         const char *dir = workingDirectory.fileSystemRepresentation;
         if (posix_spawn_file_actions_addchdir_np(&actions, dir) != 0 && log) {
             DXLogLine(log, [NSString stringWithFormat:@"[warn] 无法设置子进程工作目录：%@", workingDirectory]);
         }
+#else
+        // iOS：spawn 出来的子进程继承 App 的 cwd。所有工具调用点都用绝对路径，
+        // make 用 -C 切换工程目录，因此这里只需要在日志里留痕一次。
+        static BOOL warnedWorkingDirectory = NO;
+        if (!warnedWorkingDirectory && log) {
+            warnedWorkingDirectory = YES;
+            DXLogLine(log, [NSString stringWithFormat:@"[info] iOS 无 posix_spawn chdir；子进程沿用 App 的 cwd，工具一律用绝对路径（make -C）：%@", workingDirectory]);
+        }
+#endif
     }
 
     // spawn 属性：
