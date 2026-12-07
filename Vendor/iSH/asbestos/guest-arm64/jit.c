@@ -3490,8 +3490,8 @@ static void jit_init(void) {
     // Without a code region (-Djit_emit=false, or no executable memory at
     // run time) only AOT images run: PIC conventions, nothing translated.
     bool have_region = false;
-    bool dual = !TARGET_OS_OSX || getenv("ISH_JIT_DUALMAP") != NULL;
 #ifndef ISH_JIT_NO_EMIT
+    bool dual = !TARGET_OS_OSX || getenv("ISH_JIT_DUALMAP") != NULL;
     have_region = dual ? map_dual() : map_jit();
 #endif
     bool have_images = aot_nregistered > 0;

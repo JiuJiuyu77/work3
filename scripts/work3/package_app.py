@@ -162,6 +162,56 @@ def main():
         for f in d.iterdir():
             if f.is_file() and not f.is_symlink():
                 os.chmod(f, 0o755)
+    # Theos 的 makefile 直接 exec 了这些脚本（`#!/usr/bin/env perl`、`#!/bin/sh`），
+    # 而 iOS 上既没有 /usr/bin/env 也没有 /bin/sh —— 内核 execve 会直接 ENOENT，
+    # 表现是 `.x`（Logos）工程在第一条 logos.pl 规则上失败、打包阶段 fakeroot.sh 失败。
+    # 这里把调用点改成 `$(DYLIX_PERL) … / $(DYLIX_SHELL) …`：两个变量由引擎在
+    # make 命令行/环境里给出（指向 Toolchain 内的真 perl / bash）。
+    # 变量为空时展开成 " path"，行为退回原样，不会更糟。
+    PATCH = (
+        ("$(THEOS_BIN_PATH)/logos.pl", "$(DYLIX_PERL) $(THEOS_BIN_PATH)/logos.pl"),
+        ("$(THEOS_BIN_PATH)/gen-commands.pl", "$(DYLIX_PERL) $(THEOS_BIN_PATH)/gen-commands.pl"),
+        ("$(THEOS_BIN_PATH)/swift-bootstrapper.pl", "$(DYLIX_PERL) $(THEOS_BIN_PATH)/swift-bootstrapper.pl"),
+        ("$(THEOS_BIN_PATH)/fakeroot.sh", "$(DYLIX_SHELL) $(THEOS_BIN_PATH)/fakeroot.sh"),
+        ("$(THEOS_BIN_PATH)/convert_xml_plist.sh", "$(DYLIX_SHELL) $(THEOS_BIN_PATH)/convert_xml_plist.sh"),
+        ("$(THEOS_BIN_PATH)/package_version.sh", "$(DYLIX_SHELL) $(THEOS_BIN_PATH)/package_version.sh"),
+    )
+    patched = 0
+    for rel in ("theos-full", "theos", "theos-root/theos"):
+        mk = app / "Toolchain" / rel / "makefiles"
+        if not mk.is_dir():
+            continue
+        for f in mk.rglob("*.mk"):
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            out = []
+            changed = False
+            for line in text.splitlines(keepends=True):
+                # 只改「真的要执行脚本」的行。
+                #  - `ifneq ($(firstword …), $(THEOS_BIN_PATH)/gen-commands.pl)` 是字符串
+                #    比较，改了会让 rules.mk 反复给自己加前缀；
+                #  - TARGET_CC/CXX/SWIFTC 那三行是 gen-commands 的记录包装，只在
+                #    `make commands` 时启用，改不改都不影响编译，保持原样最安全。
+                if ("firstword" in line or "TARGET_CC =" in line or "TARGET_CXX =" in line
+                        or "TARGET_SWIFTC =" in line
+                        or ("$(shell" in line and "package_version.sh" not in line)):
+                    out.append(line)
+                    continue
+                new = line
+                for old, rep in PATCH:
+                    if rep in new:
+                        continue
+                    new = new.replace(old, rep)
+                if new != line:
+                    changed = True
+                out.append(new)
+            if changed:
+                f.write_text("".join(out), encoding="utf-8")
+                patched += 1
+    print("patched theos makefiles (interpreter prefixes): %d" % patched)
+
     helper_perl = app / "Toolchain/helpers/perl"
     if not helper_perl.exists():
         perl = app / "Toolchain/theos-root/usr/bin/perl"

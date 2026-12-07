@@ -56,15 +56,35 @@ NSDictionary *DylixCompilerProjectConfig(NSString *root) {
 NSArray<NSString *> *DylixCompilerSourcePaths(NSString *root) {
     NSDictionary *config = DylixCompilerProjectConfig(root);
     NSMutableArray *paths = [NSMutableArray array];
-    NSArray *names = [config[@"sources"] isKindOfClass:NSArray.class]
-        ? config[@"sources"]
-        : [[NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)];
-    for (NSString *name in names) {
-        NSString *path = DXProjectPath(root, name);
-        if (!path || ![@[@"x", @"xm", @"m", @"mm", @"c", @"cpp", @"swift"] containsObject:path.pathExtension.lowercaseString]) continue;
-        BOOL directory = NO;
-        if ([NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory] && !directory) [paths addObject:path];
+    NSArray *extensions = @[@"x", @"xm", @"m", @"mm", @"c", @"cpp", @"swift"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray *names = [config[@"sources"] isKindOfClass:NSArray.class] ? config[@"sources"] : nil;
+    if (names) {
+        for (NSString *name in names) {
+            NSString *path = DXProjectPath(root, name);
+            if (!path || ![extensions containsObject:path.pathExtension.lowercaseString]) continue;
+            BOOL directory = NO;
+            if ([fm fileExistsAtPath:path isDirectory:&directory] && !directory) [paths addObject:path];
+        }
+        return paths;
     }
+    // 没有 MobileCompiler.json 时递归扫子目录。以前只列顶层
+    // （contentsOfDirectoryAtPath），`Sources/Foo.m` 这种布局会得到 0 个源文件，
+    // 报「工程里没有可用源码」，看着像工程坏了。
+    NSArray *skip = @[@"build", @".theos", @".build", @"DerivedData", @"packages",
+                      @"node_modules", @"__pycache__", @".git", @".svn"];
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:root];
+    for (NSString *relative in en) {
+        NSArray *parts = [relative pathComponents];
+        BOOL skipDir = NO;
+        for (NSString *part in parts) if ([skip containsObject:part]) { skipDir = YES; break; }
+        if (skipDir) { [en skipDescendants]; continue; }
+        if (![extensions containsObject:relative.pathExtension.lowercaseString]) continue;
+        BOOL directory = NO;
+        NSString *full = [root stringByAppendingPathComponent:relative];
+        if ([fm fileExistsAtPath:full isDirectory:&directory] && !directory) [paths addObject:full];
+    }
+    [paths sortUsingSelector:@selector(compare:)];
     return paths;
 }
 
@@ -90,30 +110,53 @@ static void DXLogLine(FILE *log, NSString *line) {
 
 #pragma mark - 子进程执行（posix_spawn，逐行读、可取消）
 
-/// 运行一个可执行文件并把 stdout/stderr 合并写进 log。
-/// isCancelled 每 0.2 秒轮询一次，命中后先 SIGTERM，2 秒后 SIGKILL。
-/// 返回 waitpid 的退出码；启动失败返回 -1 并给出 launchError。
 /// 子进程可执行性预检。
-/// iOS 上 exec 一个 `#!` 脚本一定失败（沙盒里没有 /bin/sh），而 Theos 运行时里
-/// 混着 shell 脚本（wrap 工具）。提前按 Mach-O magic 判断并给出可读错误，
-/// 比让 posix_spawn 报 ENOEXEC 好定位。
-static NSString *DXExecutableRejection(NSString *path) {
+/// iOS 上 exec 一个 `#!` 脚本一定失败（沙盒里没有 /bin/sh，也没有 /usr/bin/env），
+/// 所以脚本不能 "直接 exec"，只能交给工具链里的解释器跑：
+///   `perl logos.pl …` / `bash foo.sh …`
+/// 这里给出解释器建议；返回 nil 表示是 Mach-O，可直接 exec。
+static NSString *DXScriptInterpreter(NSString *path,
+                                     NSDictionary<NSString *, NSString *> *environment,
+                                     NSString **rejection) {
+    if (rejection) *rejection = nil;
     NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
-    if (!handle) return @"文件无法打开";
-    NSData *head = [handle readDataOfLength:4];
+    if (!handle) { if (rejection) *rejection = @"文件无法打开"; return nil; }
+    NSData *head = [handle readDataOfLength:200];
     [handle closeFile];
-    if (head.length < 4) return @"文件过短，不是可执行文件";
+    if (head.length < 4) { if (rejection) *rejection = @"文件过短，不是可执行文件"; return nil; }
     const uint8_t *b = head.bytes;
     BOOL machO = (b[0] == 0xcf && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe) ||
                  (b[0] == 0xce && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe) ||
                  (b[0] == 0xca && b[1] == 0xfe && b[2] == 0xba && b[3] == 0xbe);
     if (machO) return nil;
-    if (b[0] == '#' && b[1] == '!') {
-        return @"这是 `#!` 脚本；iOS 沙盒里没有可用的 /bin/sh，不能直接 exec（需要换成 Mach-O 或由 helpers/bash 执行）";
+    if (!(b[0] == '#' && b[1] == '!')) {
+        if (rejection) *rejection = @"不是 Mach-O（文本/静态库都不能在 iOS 上直接 exec）";
+        return nil;
     }
-    return @"不是 Mach-O（脚本/文本/静态库都不能在 iOS 上直接 exec）";
+    // 取 shebang 行判断解释器类型（`#!/usr/bin/env perl` 也要认）
+    NSRange nl = [head rangeOfData:[NSData dataWithBytes:"\n" length:1] options:0 range:NSMakeRange(0, head.length)];
+    NSString *shebang = [[NSString alloc] initWithData:(nl.location != NSNotFound ? [head subdataWithRange:NSMakeRange(0, nl.location)] : head)
+                                              encoding:NSUTF8StringEncoding] ?: @"";
+    if ([shebang containsString:@"perl"]) {
+        NSString *perl = environment[@"DYLIX_PERL"];
+        if (perl.length) return perl;
+        if (rejection) *rejection = @"脚本需要 perl，但工具链里没有可用的 perl";
+        return nil;
+    }
+    if ([shebang containsString:@"python"]) {
+        if (rejection) *rejection = @"脚本需要 python；工具链不带 python，请改用 bash/perl 或提供 iOS 可执行的 python";
+        return nil;
+    }
+    // 默认按 POSIX shell 处理（#!/bin/sh、#!/bin/bash、#!/usr/bin/env bash 都归这里）
+    NSString *shell = environment[@"DYLIX_SHELL"];
+    if (shell.length) return shell;
+    if (rejection) *rejection = @"脚本需要 shell，但工具链里没有可用的 bash";
+    return nil;
 }
 
+/// 运行一个可执行文件（或脚本）并把 stdout/stderr 合并写进 log。
+/// isCancelled 每 0.2 秒轮询一次，命中后先 SIGTERM，2 秒后 SIGKILL。
+/// 返回 waitpid 的退出码；启动失败返回 -1 并给出 launchError。
 static int DXRunProcess(NSString *executable,
                         NSArray<NSString *> *arguments,
                         NSDictionary<NSString *, NSString *> *environment,
@@ -128,22 +171,35 @@ static int DXRunProcess(NSString *executable,
             [NSString stringWithFormat:@"找不到可执行的工具：%@", executable ?: @"(nil)"]}];
         return -1;
     }
-    NSString *rejection = DXExecutableRejection(executable);
+
+    // envp：以传入字典为准（调用方已含完整系统环境）
+    NSDictionary *env = environment ?: @{};
+
+    // 脚本（`#!/bin/sh`、`#!/usr/bin/env perl`）在 iOS 上不能直接 exec：
+    // 沙盒里既没有 /bin/sh 也没有 /usr/bin/env。改成「解释器 + 脚本」两段式 argv，
+    // 解释器取工具链里的 helpers/bash 或 helpers/perl（由 DYLIX_SHELL / DYLIX_PERL 指定）。
+    NSString *rejection = nil;
+    NSString *interpreter = DXScriptInterpreter(executable, env, &rejection);
     if (rejection) {
         if (launchError) *launchError = [NSError errorWithDomain:@"Dylix.Build" code:126 userInfo:@{NSLocalizedDescriptionKey:
             [NSString stringWithFormat:@"%@ 不能执行：%@", executable.lastPathComponent, rejection]}];
         return -1;
     }
 
-    // argv
-    NSMutableArray<NSString *> *all = [NSMutableArray arrayWithObject:executable];
+    // argv（脚本时：[解释器, 脚本, 参数…]）
+    NSMutableArray<NSString *> *all = [NSMutableArray array];
+    if (interpreter.length) {
+        [all addObject:interpreter];
+        [all addObject:executable];
+    } else {
+        [all addObject:executable];
+    }
     [all addObjectsFromArray:arguments ?: @[]];
     char **argv = calloc(all.count + 1, sizeof(char *));
     for (NSUInteger i = 0; i < all.count; i++) argv[i] = strdup(all[i].UTF8String ?: "");
     argv[all.count] = NULL;
+    NSString *launchPath = interpreter.length ? interpreter : executable;
 
-    // envp：以传入字典为准（调用方已含完整系统环境）
-    NSDictionary *env = environment ?: @{};
     char **envp = calloc(env.count + 1, sizeof(char *));
     NSUInteger e = 0;
     for (NSString *key in env) {
@@ -205,16 +261,17 @@ static int DXRunProcess(NSString *executable,
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
     short spawnFlags = 0;
+    BOOL ownProcessGroup = NO;
 #ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
     spawnFlags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
 #endif
 #ifdef POSIX_SPAWN_SETPGROUP
-    if (posix_spawnattr_setpgroup(&attributes, 0) == 0) spawnFlags |= POSIX_SPAWN_SETPGROUP;
+    if (posix_spawnattr_setpgroup(&attributes, 0) == 0) { spawnFlags |= POSIX_SPAWN_SETPGROUP; ownProcessGroup = YES; }
 #endif
     posix_spawnattr_setflags(&attributes, spawnFlags);
 
     pid_t pid = 0;
-    int spawnStatus = posix_spawn(&pid, executable.fileSystemRepresentation, &actions, &attributes, argv, envp);
+    int spawnStatus = posix_spawn(&pid, launchPath.fileSystemRepresentation, &actions, &attributes, argv, envp);
     posix_spawnattr_destroy(&attributes);
     posix_spawn_file_actions_destroy(&actions);
     close(fds[1]);
@@ -272,14 +329,18 @@ static int DXRunProcess(NSString *executable,
 
         if (isCancelled && isCancelled()) {
             if (!signalled) {
-                // 负 pid = 整个进程组（make 派生出来的 clang / ld 一起收）
-                kill(-pid, SIGTERM);
+                // 建了进程组就整组收（make 派生的 clang / ld 一起）；
+                // 没建成就只能杀 make 本身，不能 kill(-pid)——那会打到
+                // pid 恰好等于某个进程组 id 的无关进程上。
+                if (ownProcessGroup) kill(-pid, SIGTERM);
                 kill(pid, SIGTERM);
                 signalled = YES;
                 termAt = [NSDate date];
-                DXLogLine(log, @"\n[取消] 已向构建进程组发送 SIGTERM，等待退出…");
+                DXLogLine(log, ownProcessGroup
+                          ? @"\n[取消] 已向构建进程组发送 SIGTERM，等待退出…"
+                          : @"\n[取消] 已向构建进程发送 SIGTERM（无独立进程组），等待退出…");
             } else if (termAt && -[termAt timeIntervalSinceNow] > 2.0) {
-                kill(-pid, SIGKILL);
+                if (ownProcessGroup) kill(-pid, SIGKILL);
                 kill(pid, SIGKILL);
                 DXLogLine(log, @"[取消] SIGTERM 超时，已发送 SIGKILL");
             }
@@ -364,6 +425,55 @@ static NSString *DXTheosRoot(NSString *toolchain) {
         if ([fm fileExistsAtPath:[root stringByAppendingPathComponent:@"makefiles/common.mk"]]) return root;
     }
     return nil;
+}
+
+/// Theos 的 makefile 里有一批脚本是「直接 exec」的（`$(THEOS_BIN_PATH)/logos.pl`
+/// 之类），而 iOS 上没有 /usr/bin/env、/bin/sh —— kern execve 直接 ENOENT。
+/// 打包阶段（package_app.py）已经给包内工具链打过一次补丁；这条是给
+/// 「工具链装在 Documents」的场景兜底：确认补丁在，不在且可写就补上。
+/// 包内（签名）工具链不动 —— 那是打包阶段的责任，运行期改会破坏签名。
+static void DXEnsureTheosScriptPrefixes(NSString *theosRoot, NSString *bundlePath, FILE *log) {
+    if (!theosRoot.length) return;
+    if (bundlePath.length && [theosRoot hasPrefix:bundlePath]) return;
+    NSString *makefiles = [theosRoot stringByAppendingPathComponent:@"makefiles"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm isWritableFileAtPath:makefiles]) {
+        DXLog(log, @"[warn] THEOS makefiles 只读且未打解释器补丁：.x(Logos) / 打包脚本可能无法执行\n");
+        return;
+    }
+    NSArray *pairs = @[
+        @[@"$(THEOS_BIN_PATH)/logos.pl", @"$(DYLIX_PERL) $(THEOS_BIN_PATH)/logos.pl"],
+        @[@"$(THEOS_BIN_PATH)/swift-bootstrapper.pl", @"$(DYLIX_PERL) $(THEOS_BIN_PATH)/swift-bootstrapper.pl"],
+        @[@"$(THEOS_BIN_PATH)/fakeroot.sh", @"$(DYLIX_SHELL) $(THEOS_BIN_PATH)/fakeroot.sh"],
+        @[@"$(THEOS_BIN_PATH)/convert_xml_plist.sh", @"$(DYLIX_SHELL) $(THEOS_BIN_PATH)/convert_xml_plist.sh"],
+        @[@"$(THEOS_BIN_PATH)/package_version.sh", @"$(DYLIX_SHELL) $(THEOS_BIN_PATH)/package_version.sh"],
+    ];
+    NSUInteger patched = 0;
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:makefiles];
+    for (NSString *relative in en) {
+        if (![relative.pathExtension.lowercaseString isEqualToString:@"mk"]) continue;
+        NSString *path = [makefiles stringByAppendingPathComponent:relative];
+        NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        if (!text.length) continue;
+        NSMutableString *out = [NSMutableString string];
+        BOOL changed = NO;
+        for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+            if ([line containsString:@"firstword"] || [line containsString:@"TARGET_CC ="]
+                || [line containsString:@"TARGET_CXX ="] || [line containsString:@"TARGET_SWIFTC ="]) {
+                [out appendFormat:@"%@\n", line];
+                continue;
+            }
+            NSString *next = line;
+            for (NSArray *pair in pairs) {
+                if ([next containsString:pair[1]]) continue;
+                next = [next stringByReplacingOccurrencesOfString:pair[0] withString:pair[1]];
+            }
+            if (![next isEqualToString:line]) changed = YES;
+            [out appendFormat:@"%@\n", next];
+        }
+        if (changed && [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) patched++;
+    }
+    if (patched) DXLog(log, @"已给 %lu 个 makefile 补上解释器前缀（iOS 不能直接 exec 脚本）\n", (unsigned long)patched);
 }
 
 static NSArray<NSString *> *DXSDKDirectories(NSString *toolchain, NSString *theosRoot) {
@@ -476,9 +586,40 @@ static NSString *DXSelectSDK(NSArray<NSString *> *sdks, NSString *requested) {
     } else {
         env[@"DYLD_LIBRARY_PATH"] = [libs componentsJoinedByString:@":"];
     }
-    env[@"PERL5LIB"] = [NSString stringWithFormat:@"%@:%@",
-        [toolchain stringByAppendingPathComponent:@"theos-root/usr/lib/perl5"],
-        [toolchain stringByAppendingPathComponent:@"theos-root/lib/perl5"]];
+    // perl 从哪来：theos-root 里有一份，Procursus 的 ios-tools 里也常有一份。
+    // 之前 PERL5LIB 只指 theos-root —— 若实际用的是 ios-tools/usr/bin/perl，
+    // 它编进去的 @INC 是 /usr/lib/perl5（iOS 上不存在），logos.pl 找不到
+    // Digest::MD5 / Module::Load 就整个 `.x` 构建失败。
+    NSMutableArray<NSString *> *perlLibs = [NSMutableArray array];
+    for (NSString *base in @[@"ios-tools/usr/lib/perl5", @"ios-tools/usr/lib/perl5/site_perl",
+                             @"ios-tools/usr/share/perl5", @"ios-tools/usr/lib/perl5/vendor_perl",
+                             @"theos-root/usr/lib/perl5", @"theos-root/lib/perl5",
+                             @"theos-full/bin/lib"]) {
+        NSString *p = [toolchain stringByAppendingPathComponent:base];
+        BOOL isDir = NO;
+        if ([[NSFileManager defaultManager] fileExistsAtPath:p isDirectory:&isDir] && isDir) [perlLibs addObject:p];
+    }
+    env[@"PERL5LIB"] = [perlLibs componentsJoinedByString:@":"];
+    env[@"PERL_USE_UNSAFE_INC"] = @"1";   // 5.26+ 默认把 "." 移出 @INC，logos.pl 依赖旧行为
+    // [T-build-script-shebang] 子进程跑 `#!` 脚本时用的解释器。iOS 上没有
+    // /bin/sh、/usr/bin/perl、/usr/bin/env，所以 DXRunProcess 必须显式用这两个
+    // 路径去拼「interpreter + script」两段式 argv，否则 Logos(.x)、Theos 的
+    // logos.pl / gen-commands.pl / fakeroot.sh 全部 ENOEXEC。
+    NSString *shell = DXFindTool(toolchain, @[@"helpers/bash",
+                                             @"ios-tools/usr/bin/bash",
+                                             @"theos-root/usr/bin/bash",
+                                             @"theos-root/bin/bash"]);
+    NSString *perl = DXFindTool(toolchain, @[@"helpers/perl",
+                                            @"ios-tools/usr/bin/perl",
+                                            @"theos-root/usr/bin/perl"]);
+    if (shell.length) env[@"DYLIX_SHELL"] = shell;
+    if (perl.length) env[@"DYLIX_PERL"] = perl;
+    // Theos 的 makefile 用 $(SHELL) 跑 recipe，也用它跑 $(shell …)；
+    // 不传就会 fall back 到不存在的 /bin/sh，第一条 recipe 就 not found。
+    if (shell.length) env[@"SHELL"] = shell;
+    // HOME / TMPDIR：perl（FindBin、File::Temp）与 dpkg-deb 都需要可写的临时目录；
+    // 进程继承的 HOME 是 App 容器，正常；TMPDIR 缺失时补上。
+    if (![env[@"TMPDIR"] length]) env[@"TMPDIR"] = NSTemporaryDirectory() ?: @"/tmp";
     return env;
 }
 
@@ -707,8 +848,14 @@ static BOOL DXCopyProject(NSString *source, NSString *destination, NSError **err
         }
         NSString *sdkVersion = [[sdk.lastPathComponent stringByReplacingOccurrencesOfString:@"iPhoneOS" withString:@""] stringByReplacingOccurrencesOfString:@".sdk" withString:@""];
         NSString *minimum = [config[@"deploymentTarget"] isKindOfClass:NSString.class] ? config[@"deploymentTarget"] : @"15.0";
-        // 最低版本不能高于 SDK 版本，否则 Theos 会拒绝
-        if ([minimum compare:sdkVersion options:NSNumericSearch] == NSOrderedDescending) minimum = @"15.0";
+        // 最低版本不能高于 SDK 版本，否则 Theos 会拒绝。
+        // 以前越界时直接回退成 15.0：用户明明填 17.0，产物却悄悄按 15.0 部署目标编，
+        // 而且日志里看不出来。正确做法是夹到当前 SDK 版本。
+        if ([minimum compare:sdkVersion options:NSNumericSearch] == NSOrderedDescending) {
+            DXLog(log, @"[warn] deploymentTarget=%@ 高于 SDK %@，改按 %@ 构建\n",
+                  minimum, sdkVersion, sdkVersion);
+            minimum = sdkVersion;
+        }
         NSString *cpu = [config[@"cpuArchitecture"] isEqual:@"arm64e"] ? @"arm64e" : @"arm64";
         NSString *product = [config[@"productName"] isKindOfClass:NSString.class] ? config[@"productName"]
                           : [config[@"name"] isKindOfClass:NSString.class] ? config[@"name"] : @"DylixProduct";
@@ -719,6 +866,7 @@ static BOOL DXCopyProject(NSString *source, NSString *destination, NSError **err
               toolchain.UTF8String, theos.UTF8String, sdk.lastPathComponent.UTF8String, sdkVersion.UTF8String,
               cpu.UTF8String, minimum.UTF8String, primaryScheme.UTF8String);
         NSDictionary *env = [self environmentForToolchain:toolchain theos:theos sdk:sdk];
+        DXEnsureTheosScriptPrefixes(theos, NSBundle.mainBundle.bundlePath, log);
         // SHELL 必须是真实存在的 shell：GNU make 用它跑每一条 recipe。
         // iOS 上没有 /bin/sh、也没有 /bin/bash，所以只能从工具链里取。
         NSString *bash = DXFindTool(toolchain, @[@"helpers/bash",
@@ -770,6 +918,14 @@ static BOOL DXCopyProject(NSString *source, NSString *destination, NSError **err
         NSString *installName = [primaryScheme isEqual:@"roothide"]
             ? [NSString stringWithFormat:@"@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/%@.dylib", product]
             : [NSString stringWithFormat:@"@rpath/%@.dylib", product];
+        // [T-build-multischeme-note] 只编译一次，LC_ID_DYLIB 里写的是 primaryScheme
+        // 那套 install_name。若同时勾了 roothide 和 rootless，另一个包的 dylib
+        // 仍带主方案的 install_name（加载走 filter plist 的绝对路径，一般不影响
+        // 运行，但 reexport/link_name 查询会对不上）。这里如实记进日志。
+        if (schemes.count > 1) {
+            DXLog(log, @"[warn] 勾选了 %lu 种包类型，只按 %@ 的 install_name 编译一次：%@\n",
+                  (unsigned long)schemes.count, primaryScheme, installName);
+        }
         NSString *makefile = DXMakefileForProduct(product, relativeSources, config, sdkVersion, minimum, cpu, primaryScheme, installName);
         [makefile writeToFile:[work stringByAppendingPathComponent:@"Makefile"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
@@ -873,7 +1029,20 @@ static BOOL DXCopyProject(NSString *source, NSString *destination, NSError **err
                     BOOL hasControl = [[NSFileManager defaultManager] fileExistsAtPath:[work stringByAppendingPathComponent:@"control"]];
                     NSMutableArray *plists = [NSMutableArray array];
                     for (NSString *file in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:work error:nil])
-                        if ([file.pathExtension.lowercaseString isEqualToString:@"plist"]) [plists addObject:file];
+                        if ([file.pathExtension.lowercaseString isEqualToString:@"plist"]
+                            && ![file isEqualToString:@"Info.plist"]) [plists addObject:file];
+                    // 过滤 plist 的约定名是 <product>.plist；否则取「唯一那个」。
+                    // 以前要求 plists.count == 1，工程里多带一个 plist 就会静默
+                    // 回落成自动生成的包信息，用户自己的 control / Filter 全丢掉。
+                    NSString *filterName = nil;
+                    NSString *preferredPlist = [product stringByAppendingPathExtension:@"plist"];
+                    if ([plists containsObject:preferredPlist]) filterName = preferredPlist;
+                    else if (plists.count == 1) filterName = plists.firstObject;
+                    BOOL resourced = hasControl && filterName.length;
+                    if (hasControl && !filterName.length) {
+                        DXLog(log, @"[warn] 有 control 但找不到过滤 plist（%lu 个候选），改用自动生成包信息\n",
+                              (unsigned long)plists.count);
+                    }
                     for (NSString *scheme in packageSchemes) {
                         if (self.cancelRequested) { overall = NO; packageError = @"构建已取消"; break; }
                         NSString *variantName = schemes.count > 1
@@ -883,9 +1052,9 @@ static BOOL DXCopyProject(NSString *source, NSString *destination, NSError **err
                         NSData *deb = nil;
                         NSError *pkgError = nil;
                         NSData *image = [NSData dataWithContentsOfFile:copy];
-                        if (hasControl && plists.count == 1) {
+                        if (resourced) {
                             NSString *control = [NSString stringWithContentsOfFile:[work stringByAppendingPathComponent:@"control"] encoding:NSUTF8StringEncoding error:nil];
-                            NSData *filter = [NSData dataWithContentsOfFile:[work stringByAppendingPathComponent:plists.firstObject]];
+                            NSData *filter = [NSData dataWithContentsOfFile:[work stringByAppendingPathComponent:filterName]];
                             if (control.length && filter.length) {
                                 deb = TMCDebPackageWithResources(image, product, filter, TMCControlForScheme(control, scheme), work, scheme, config, &pkgError);
                             } else {

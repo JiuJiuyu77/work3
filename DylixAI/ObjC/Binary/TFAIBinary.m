@@ -7,6 +7,7 @@
 #import <mach-o/nlist.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <dlfcn.h>
+#import <signal.h>
 #import <spawn.h>
 #import <sys/wait.h>
 #import <unistd.h>
