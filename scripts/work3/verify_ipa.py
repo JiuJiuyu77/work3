@@ -119,11 +119,15 @@ def main():
                 problems.append("缺少 %s（候选：%s）" % (label, ", ".join(candidates)))
 
         # exec bits: required tools + every direct child of EXEC_DIRS
+        # SDK 的 SDKSettings.plist 也在必需表里，但它是数据文件；把"必需条目"
+        # 一律当成可执行文件会让门禁在第一次就误报（真红过一次）。
+        NON_EXEC_SUFFIXES = (".plist", ".json", ".mk", ".h", ".txt", ".md")
         exec_targets = set()
         for label, candidates in REQUIRED_ANY:
             for c in candidates:
                 if prefix + c in by_name:
-                    exec_targets.add(prefix + c)
+                    if not c.endswith(NON_EXEC_SUFFIXES):
+                        exec_targets.add(prefix + c)
                     break
         for rel in REQUIRED:
             if prefix + rel in by_name and rel.endswith(("clang", "swiftc", "logos.pl")):
