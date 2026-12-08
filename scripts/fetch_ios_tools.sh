@@ -95,3 +95,20 @@ done
 if [ -x "$DEST/usr/bin/gawk" ] && [ ! -e "$DEST/usr/bin/awk" ]; then
   ln -sf gawk "$DEST/usr/bin/awk" && echo "  awk -> gawk"
 fi
+
+# 抓取失败以前是「跳过、不阻断」，结果要等到设备上第一条 recipe 才暴露
+# "awk: not found"。这里把必需项一次性验完：包内（theos-root/helpers）有
+# 的算通过，两边都没有的直接让 CI 失败。
+echo "---- 必需工具校验 ----"
+fail=0
+for t in bash perl make ldid dpkg-deb awk; do
+  if [ -x "$DEST/usr/bin/$t" ]; then
+    echo "  OK       ios-tools/$t"
+  elif [ -x "$TC/theos-root/usr/bin/$t" ] || [ -x "$TC/helpers/$t" ]; then
+    echo "  FALLBACK 包内 $t"
+  else
+    echo "::error::缺少必需工具 $t（Procursus 抓取失败，包内也没有）"
+    fail=1
+  fi
+done
+[ "$fail" -eq 0 ] || exit 1

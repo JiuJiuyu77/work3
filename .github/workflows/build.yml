@@ -46,12 +46,34 @@ jobs:
           rustup target add aarch64-apple-ios
           meson --version; ninja --version; cmake --version | head -1
 
+      # 版本号只在这里算一次：打 tag 时用 tag（去掉 v 前缀），否则用开发版本。
+      # 包内 Info.plist 与 Release 标题必须同源，避免「tag v1.0.1、包里 1.0.0」。
+      - name: 计算版本号
+        id: ver
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="1.0.0"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: 静态检查（脚本语法 / plist）
+        run: |
+          set -euo pipefail
+          while IFS= read -r f; do bash -n "$f"; done < <(git ls-files '*sh')
+          python3 -c "import ast,sys; [ast.parse(open(f, encoding='utf-8').read(), f) for f in sys.argv[1:]]" $(git ls-files '*py')
+          plutil -lint Info.plist Dylix.entitlements
+
+      # 缓存键带上脚本哈希：工具链装配脚本一改，旧 tar 里的布局/权限就不该再复用。
       - name: 缓存工具链
         id: tc-cache
         uses: actions/cache@v4
         with:
           path: BundledToolchain.tar.gz
-          key: work3-toolchain-v3
+          key: work3-toolchain-v4-${{ hashFiles('scripts/work3/prepare_toolchain.sh', 'scripts/work3/prepare_deps.sh', 'scripts/prepare_bundle_extras.sh', 'scripts/fetch_ios_tools.sh', 'scripts/prune_toolchain.py') }}
 
       - name: 装配工具链
         run: |
@@ -68,13 +90,26 @@ jobs:
             rm -f BundledToolchain.tar.gz
             tar czf BundledToolchain.tar.gz -C BundledToolchain .
           fi
-          # 缓存恢复后 tar 可能丢执行位，统一补回
+          # 缓存恢复后 tar 可能丢执行位，统一补回（递归，别再只补顶层）
           chmod +x BundledToolchain/ollvm/bin/clang BundledToolchain/swift-toolchain/usr/bin/swiftc \
                    BundledToolchain/theos-root/usr/bin/make BundledToolchain/helpers/bash 2>/dev/null || true
+          for d in helpers theos-full/bin theos-root/usr/bin theos-root/usr/lib/llvm-16/bin \
+                   ollvm/bin reverse/bin bin-lld ios-tools/usr/bin swift-toolchain/usr/bin; do
+            [ -d "BundledToolchain/$d" ] || continue
+            find "BundledToolchain/$d" -maxdepth 1 -type f -exec chmod 0755 {} + 2>/dev/null || true
+          done
           du -sh BundledToolchain
           test -f BundledToolchain/theos-full/makefiles/common.mk
           test -x BundledToolchain/ollvm/bin/clang
           test -x BundledToolchain/swift-toolchain/usr/bin/swiftc
+
+      # 静态自检：缺工具 / 无执行位 / 依赖指向 /var/jb / 混进 setuid 位，全在这里失败，
+      # 而不是等到设备上第一条 make recipe 才报 "not found"。
+      - name: 工具链自检（静态）
+        run: |
+          set -euo pipefail
+          python3 scripts/work3/audit_toolchain.py BundledToolchain \
+            --json build-audit-toolchain.json | tee toolchain-audit.log
 
       - name: 缓存工程依赖
         uses: actions/cache@v4
@@ -115,6 +150,8 @@ jobs:
           cp -R BundledToolchain "$APP/Toolchain"
           date -u +%Y-%m-%dT%H:%M:%SZ > "$APP/Toolchain.version"
           du -sh "$APP/Toolchain"
+          # 装进包里的那份才是设备真正执行的那份：再查一次，防止 cp 丢权限。
+          python3 scripts/work3/audit_toolchain.py "$APP/Toolchain" --label in-app
 
       - name: 准备 CoreTrust 预签名工具
         run: |
@@ -145,7 +182,7 @@ jobs:
           python3 scripts/work3/package_app.py \
             --app build/dd/Build/Products/Release-iphoneos/Workbench.app \
             --ldid "$WB_LDID" --ct-bypass "$WB_CT_BYPASS" \
-            --version 1.0.0 --build "${{ github.run_number }}" \
+            --version "$VERSION" --build "${{ github.run_number }}" \
             --bundle-id com.HuQing.Workbench
           ls -lh build/*.ipa
 
@@ -155,6 +192,8 @@ jobs:
           SZ=$(stat -f%z build/*.ipa)
           echo "IPA bytes: $SZ"
           if [ "$SZ" -ge 2147483648 ]; then echo "::error::IPA 超过 2GiB"; exit 1; fi
+          # 结构 / 版本 / 可执行位 / 必需条目，直接读成品 IPA，不信源树
+          python3 scripts/work3/verify_ipa.py build/*.ipa --expect-version "$VERSION" | tee ipa-verify.log
           unzip -l build/*.ipa | grep -q 'Payload/Workbench.app/Toolchain/theos-full/makefiles/common.mk'
           unzip -l build/*.ipa | grep -q 'Payload/Workbench.app/Toolchain/ollvm/bin/clang'
           unzip -l build/*.ipa | grep -q 'Payload/Workbench.app/Toolchain/swift-toolchain/usr/bin/swiftc'
@@ -164,6 +203,19 @@ jobs:
           # (TSPreAppliedExploitType=2) 装完启动即退。这里直接验 CMS blob。
           python3 scripts/work3/verify_app.py build/dd/Build/Products/Release-iphoneos/Workbench.app --require-cms
           unzip -l build/*.ipa | tail -1
+
+      - name: 上传审计结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: work3-audit
+          path: |
+            toolchain-audit.log
+            build-audit-toolchain.json
+            ipa-verify.log
+            /tmp/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
@@ -178,6 +230,10 @@ jobs:
         run: |
           # 先打所有 error: 行（tail -120 只留最后 120 行，前面的错误会被切掉）
           grep -nE '(: (error|fatal error):|error: )' /tmp/xcodebuild.log | head -60 || true
+          echo '--- toolchain audit ---'
+          tail -60 toolchain-audit.log 2>/dev/null || true
+          echo '--- ipa verify ---'
+          tail -40 ipa-verify.log 2>/dev/null || true
           echo '--- tail ---'
           tail -120 /tmp/xcodebuild.log || true
 
@@ -189,14 +245,22 @@ jobs:
     permissions:
       contents: write
     steps:
+      # 校验脚本在仓库里，release 任务必须自己 checkout 一份（下载产物只给 IPA）。
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: work3-ipa
           path: dist
+      - name: 核验 tag 与包内版本一致
+        run: python3 scripts/work3/check_release_tag.py dist/*.ipa "$GITHUB_REF_NAME"
       - uses: softprops/action-gh-release@v2
         with:
           name: work3 ${{ github.ref_name }}
+          body: |
+            work3 子进程 Theos / OLLVM / Swift 工具链构建。
+
+            安装：TrollStore 直接安装 IPA（包内已做 CoreTrust 预签名，TSPreAppliedExploitType=2）。
+            本版构建号：${{ github.run_number }}；构建日志与工具链审计结果见该次 Actions 运行的 work3-audit 产物。
           files: dist/*.ipa
-          generate_release_notes: true
           draft: false
           prerelease: false

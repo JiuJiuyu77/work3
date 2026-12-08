@@ -24,6 +24,7 @@ Exit:  0 ok, 1 a signature problem was found
 """
 import argparse
 import pathlib
+import plistlib
 import sys
 
 SIGNABLE_FILETYPES = {2, 6, 8}          # MH_EXECUTE / MH_DYLIB / MH_BUNDLE
@@ -142,15 +143,27 @@ def main():
                 missing_cms.append(path.relative_to(app))
 
     print("mach-o: %d signable, %d signed, %d with CMS bypass" % (total, signed, cms))
-    main_exe = app / "Workbench"
-    if main_exe.is_file():
-        info = inspect(main_exe) or []
-        main_ok = any(filetype == 2 and has_cms for filetype, _sig, has_cms in info)
-        print("main executable CMS bypass: %s" % ("yes" if main_ok else "NO"))
-        if args.require_cms and not main_ok:
-            print("::error::Workbench 主二进制没有 CMS 绕过签名——"
-                  "ldid 在 ct_bypass 之后重签过，TrollStore 安装后会启动即退")
-            return 1
+    # 主可执行文件从 Info.plist 的 CFBundleExecutable 取：写死 "Workbench"
+    # 时，产品名一改（或 target 改名）这里就会静默变成「没有主二进制、直接通过」。
+    info = {}
+    plist = app / "Info.plist"
+    if plist.is_file():
+        try:
+            info = plistlib.loads(plist.read_bytes())
+        except Exception:  # noqa: BLE001 - a broken plist is reported below
+            info = {}
+    exe_name = info.get("CFBundleExecutable") or app.stem
+    main_exe = app / exe_name
+    if not main_exe.is_file():
+        print("::error::主可执行文件不存在：%s（CFBundleExecutable=%s）" % (main_exe, exe_name))
+        return 1
+    info = inspect(main_exe) or []
+    main_ok = any(filetype == 2 and has_cms for filetype, _sig, has_cms in info)
+    print("main executable (%s) CMS bypass: %s" % (exe_name, "yes" if main_ok else "NO"))
+    if args.require_cms and not main_ok:
+        print("::error::%s 主二进制没有 CMS 绕过签名——"
+              "ldid 在 ct_bypass 之后重签过，TrollStore 安装后会启动即退" % exe_name)
+        return 1
 
     if missing_cms:
         print("missing CMS (first 20):")

@@ -19,12 +19,41 @@ removed = 0
 freed = 0
 
 
+def force_rmtree(path: Path):
+    """rmtree that survives read-only modes.
+
+    运行时 tar 包里的目录常常是 0555：unlink 需要父目录可写，因此
+    shutil.rmtree(path, ignore_errors=True) 会静默失败——体积统计显示
+    “裁剪成功”，实际一个文件没删。这里先把整棵树改成可写再删，删完
+    断言它真的不存在。
+    """
+    # 1) 先把父链改成可写：rmdir(path) 要求**父目录**可写，
+    #    只改 path 内部权限是不够的（0555 的 theos-root 会让 rmdir 直接 EACCES）。
+    cur = path.parent
+    while cur != cur.parent:
+        try:
+            cur.chmod(0o755)
+        except OSError:
+            pass
+        cur = cur.parent
+    # 2) 再把整棵子树里的目录改成可写，unlink 才能清掉里面的文件。
+    for item in [path] + [p for p in path.rglob('*')]:
+        try:
+            if item.is_dir() and not item.is_symlink():
+                item.chmod(0o755)
+        except OSError:
+            pass
+    shutil.rmtree(path, ignore_errors=True)
+    if path.exists():
+        raise SystemExit('prune: failed to remove %s' % path)
+
+
 def drop(path: Path):
     global removed, freed
     if path.is_dir() and not path.is_symlink():
         size = sum(f.stat().st_size for f in path.rglob('*')
                    if f.is_file() and not f.is_symlink())
-        shutil.rmtree(path, ignore_errors=True)
+        force_rmtree(path)
     elif path.exists() or path.is_symlink():
         try:
             size = path.stat().st_size
@@ -57,6 +86,12 @@ if swift_bin.is_dir():
 # Theos 仓库里的文档/测试/示例与构建无关。
 for name in ['docs', 'tests', 'examples', 'html', 'assets', '.git', '.github']:
     drop(root / 'theos-full' / name)
+
+# Procursus 的 theos-root/bin 是 theos-root/usr/bin 的旧布局复制品（45 个文件、
+# 没有执行位、rpath 全是 @loader_path/../lib 而 theos-root/lib 并不存在）。
+# 设备构建只走 usr/bin；这棵残留树一旦被 chmod 或放进 PATH，就会在 dyld 阶段
+# 报 Library not loaded。删掉，避免以后有人“顺手补执行位”。
+drop(root / 'theos-root' / 'bin')
 
 # OLLVM 的 clang++ 与 clang 是同一份 80MB 二进制；clang 按 argv[0] 分派。
 ollvm_bin = root / 'ollvm/bin'

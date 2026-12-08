@@ -109,22 +109,30 @@ done
 
 # 可执行位
 chmod -R u+rwX,go+rX "$TC" 2>/dev/null || true
+# 注意：BSD/macOS 的 xargs 没有 -r（GNU 专有），以前这条静默失败，
+# 缓存恢复后嵌套脚本就一直没有执行位。改成 -exec，两端都成立。
 for d in helpers theos-full/bin theos-root/usr/bin theos-root/usr/lib/llvm-16/bin \
          ollvm/bin reverse/bin bin-lld ios-tools/usr/bin swift-toolchain/usr/bin; do
-  [ -d "$TC/$d" ] && find "$TC/$d" -type f -perm -u+x -o -type f -name '*.sh' 2>/dev/null | xargs -r chmod 0755 || true
-done
-for d in helpers theos-full/bin theos-root/usr/bin ollvm/bin reverse/bin bin-lld ios-tools/usr/bin swift-toolchain/usr/bin; do
-  [ -d "$TC/$d" ] && find "$TC/$d" -maxdepth 1 -type f -exec chmod 0755 {} + || true
+  [ -d "$TC/$d" ] || continue
+  find "$TC/$d" -maxdepth 1 -type f -exec chmod 0755 {} + 2>/dev/null || true
 done
 if [ ! -e "$TC/helpers/perl" ] && [ -f "$TC/theos-root/usr/bin/perl" ]; then
   ln -s ../theos-root/usr/bin/perl "$TC/helpers/perl"
+fi
+if [ ! -e "$TC/helpers/bash" ]; then
+  for rel in ios-tools/usr/bin/bash theos-root/usr/bin/bash helpers/bash; do
+    [ -f "$TC/$rel" ] || continue
+    ln -s "../$rel" "$TC/helpers/bash"
+    break
+  done
 fi
 
 echo "---- 关键组件 ----"
 for f in theos-full/makefiles/common.mk theos-full/bin/logos.pl \
          theos-root/usr/bin/make theos-root/usr/bin/ldid theos-root/usr/bin/dpkg-deb \
-         ollvm/bin/clang swift-toolchain/usr/bin/swiftc helpers/bash; do
+         theos-root/usr/bin/rsync theos-root/usr/bin/install \
+         ollvm/bin/clang swift-toolchain/usr/bin/swiftc helpers/bash helpers/perl; do
   if [ -e "$TC/$f" ]; then echo "  OK  $f"; else echo "  MISS $f"; fi
 done
-ls "$TC/sdks" 2>/dev/null || true
+ls "$TC/theos-full/sdks" 2>/dev/null || true
 du -sh "$TC"

@@ -417,6 +417,78 @@ static NSString *DXFindTool(NSString *toolchain, NSArray<NSString *> *relatives)
     return nil;
 }
 
+static BOOL DXDirectoryExists(NSString *path) {
+    BOOL isDir = NO;
+    return path.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&isDir] && isDir;
+}
+
+/// 子进程环境：只清掉会把越狱/插件注入库带进 clang、make 的 DYLD_* 变量。
+/// App 自己被注入是既定环境；让 clang 继承同样的 dylib 会直接 ABI 不匹配。
+/// 我们显式设置的 DYLD_LIBRARY_PATH 在 environmentForToolchain: 里重新写入。
+static NSDictionary<NSString *, NSString *> *DXSanitizedEnvironment(void) {
+    NSMutableDictionary *env = [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
+    NSArray<NSString *> *drop = @[@"DYLD_INSERT_LIBRARIES", @"DYLD_FRAMEWORK_PATH",
+                                  @"DYLD_FALLBACK_FRAMEWORK_PATH", @"DYLD_ROOT_PATH",
+                                  @"DYLD_SHARED_CACHE_DIR", @"DYLD_SHARED_REGION",
+                                  @"DYLD_VERSIONED_LIBRARY_PATH", @"DYLD_VERSIONED_FRAMEWORK_PATH",
+                                  @"DYLD_IMAGE_SUFFIX"];
+    for (NSString *key in drop) [env removeObjectForKey:key];
+    return env;
+}
+
+/// 设备侧工具链体检：工具在不在、有没有执行位、属主/权限是多少，全部写进 build.log。
+/// iOS 能不能 exec 只看「签名 + 执行位」，不看属主是不是 root；这段就是为了
+/// 把「root 二进制」这类猜测变成可核查的现场证据，并在包可写时自动补执行位。
+static void DXToolchainPreflight(NSString *toolchain, FILE *log) {
+    if (!toolchain.length) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSArray<NSString *> *> *required = @[
+        @[@"make", @"theos-root/usr/bin/make", @"ios-tools/usr/bin/make"],
+        @[@"bash", @"helpers/bash", @"ios-tools/usr/bin/bash", @"theos-root/usr/bin/bash"],
+        @[@"perl", @"helpers/perl", @"theos-root/usr/bin/perl", @"ios-tools/usr/bin/perl"],
+        @[@"ldid", @"theos-root/usr/bin/ldid", @"ios-tools/usr/bin/ldid"],
+        @[@"dpkg-deb", @"theos-root/usr/bin/dpkg-deb", @"ios-tools/usr/bin/dpkg-deb"],
+        @[@"clang", @"ollvm/bin/clang", @"theos-root/usr/lib/llvm-16/bin/clang"],
+        @[@"ld", @"theos-root/usr/bin/ld", @"ios-tools/usr/bin/ld"],
+        @[@"strip", @"theos-root/usr/bin/strip", @"ios-tools/usr/bin/strip"],
+        @[@"lipo", @"theos-root/usr/bin/lipo", @"ios-tools/usr/bin/lipo"],
+        @[@"codesign_allocate", @"theos-root/usr/bin/codesign_allocate"],
+        @[@"rsync", @"theos-root/usr/bin/rsync", @"ios-tools/usr/bin/rsync"],
+        @[@"swiftc", @"swift-toolchain/usr/bin/swiftc"],
+    ];
+    DXLog(log, @"[preflight] process uid=%u euid=%u\n", (unsigned)getuid(), (unsigned)geteuid());
+    for (NSArray<NSString *> *entry in required) {
+        NSString *tool = entry.firstObject;
+        NSString *hit = nil;
+        for (NSUInteger i = 1; i < entry.count; i++) {
+            NSString *path = [toolchain stringByAppendingPathComponent:entry[i]];
+            if ([fm isExecutableFileAtPath:path]) { hit = path; break; }
+        }
+        if (!hit.length) {
+            // 找到「文件存在但没有执行位」的那一个，能补就补（包内不可写就只报）。
+            NSString *last = [toolchain stringByAppendingPathComponent:entry.lastObject];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:last error:nil];
+            unsigned bits = [attrs[NSFilePosixPermissions] unsignedIntValue];
+            DXLog(log, @"[preflight] ✗ %@ 不可执行（存在=%@ mode=%o）\n",
+                  tool, attrs ? @"yes" : @"no", bits);
+            if (attrs && bits && [fm isWritableFileAtPath:last] &&
+                [fm setAttributes:@{NSFilePosixPermissions: @(bits | 0755)} ofItemAtPath:last error:nil]) {
+                DXLog(log, @"[preflight]   已补执行位：%@ → %o\n", entry.lastObject, (bits | 0755));
+            }
+            continue;
+        }
+        NSDictionary *attrs = [fm attributesOfItemAtPath:hit error:nil];
+        unsigned bits = [attrs[NSFilePosixPermissions] unsignedIntValue];
+        NSNumber *owner = attrs[NSFileOwnerAccountID];
+        if (bits & 06000) {
+            DXLog(log, @"[preflight] ! %@ 带 setuid/setgid（iOS 会忽略，打包时应清掉）：%@\n",
+                  tool, hit.lastPathComponent);
+        }
+        DXLog(log, @"[preflight] ✓ %@ → %@ owner=%u mode=%o\n", tool, hit.lastPathComponent,
+              owner.unsignedIntValue, bits);
+    }
+}
+
 /// Theos 根：包内固定 theos-full；若运行时是平铺布局，退回 theos-root/theos。
 static NSString *DXTheosRoot(NSString *toolchain) {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -443,6 +515,7 @@ static void DXEnsureTheosScriptPrefixes(NSString *theosRoot, NSString *bundlePat
     }
     NSArray *pairs = @[
         @[@"$(THEOS_BIN_PATH)/logos.pl", @"$(DYLIX_PERL) $(THEOS_BIN_PATH)/logos.pl"],
+        @[@"$(THEOS_BIN_PATH)/gen-commands.pl", @"$(DYLIX_PERL) $(THEOS_BIN_PATH)/gen-commands.pl"],
         @[@"$(THEOS_BIN_PATH)/swift-bootstrapper.pl", @"$(DYLIX_PERL) $(THEOS_BIN_PATH)/swift-bootstrapper.pl"],
         @[@"$(THEOS_BIN_PATH)/fakeroot.sh", @"$(DYLIX_SHELL) $(THEOS_BIN_PATH)/fakeroot.sh"],
         @[@"$(THEOS_BIN_PATH)/convert_xml_plist.sh", @"$(DYLIX_SHELL) $(THEOS_BIN_PATH)/convert_xml_plist.sh"],
@@ -569,20 +642,28 @@ static NSString *DXSelectSDK(NSArray<NSString *> *sdks, NSString *requested) {
 - (NSDictionary<NSString *, NSString *> *)environmentForToolchain:(NSString *)toolchain
                                                               theos:(NSString *)theosRoot
                                                                 sdk:(NSString *)sdk {
-    NSMutableDictionary *env = [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
+    NSMutableDictionary *env = [NSMutableDictionary dictionaryWithDictionary:DXSanitizedEnvironment()];
     NSMutableArray<NSString *> *pathDirs = [NSMutableArray array];
     // 顺序：OLLVM clang 优先，其次 Theos 自带 coreutils / make / ldid。
+    // 注意不要再把 theos-root/bin 放进 PATH：那是 usr/bin 的旧布局复制品，
+    // rpath 是 @loader_path/../lib 而 theos-root/lib 不存在，一旦被找到就是
+    // dyld "Library not loaded"。prepare_toolchain 已经把整棵树删掉。
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"ollvm/bin"]];
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"theos-root/usr/bin"]];
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"theos-root/usr/lib/llvm-16/bin"]];
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"bin-lld"]];
-    [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"theos-root/bin"]];
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"helpers"]];
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"theos-full/bin"]];
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"ios-tools/usr/bin"]];
     [pathDirs addObject:[toolchain stringByAppendingPathComponent:@"swift-toolchain/usr/bin"]];
     [pathDirs addObjectsFromArray:@[@"/usr/bin", @"/bin", @"/usr/sbin", @"/sbin"]];
-    env[@"PATH"] = [pathDirs componentsJoinedByString:@":"];
+    // 不存在的目录留在 PATH 里只会让 `type`/shell 多 stat 几次，还会掩盖
+    // 「工具链没装全」的现场；这里先过滤，缺什么由 preflight 明确报出来。
+    NSMutableArray<NSString *> *existingPathDirs = [NSMutableArray array];
+    for (NSString *dir in pathDirs) {
+        if (DXDirectoryExists(dir)) [existingPathDirs addObject:dir];
+    }
+    env[@"PATH"] = [existingPathDirs componentsJoinedByString:@":"];
     env[@"THEOS"] = theosRoot ?: @"";
     env[@"SYSROOT"] = sdk ?: @"";
     env[@"THEOS_SDK"] = sdk ?: @"";
@@ -597,18 +678,15 @@ static NSString *DXSelectSDK(NSArray<NSString *> *sdks, NSString *requested) {
     [libs addObject:[toolchain stringByAppendingPathComponent:@"theos-root/usr/lib/llvm-16/lib"]];
     [libs addObject:[toolchain stringByAppendingPathComponent:@"ollvm/lib"]];
     [libs addObject:[toolchain stringByAppendingPathComponent:@"swift-toolchain/usr/lib/swift"]];
-    NSString *existingLD = env[@"LD_LIBRARY_PATH"];
-    NSString *existingDYLD = env[@"DYLD_LIBRARY_PATH"];
-    if (existingLD.length) [libs addObject:existingLD];
+    // 继承来的 LD_LIBRARY_PATH / DYLD_LIBRARY_PATH 一律不往下传：
+    // 越狱/插件环境下它们是注入的库目录，clang 继承后会在 dyld 阶段加载
+    // 不相干的 dylib（ABI 不同、符号冲突），表现为编译器一启动就崩。
+    // 子进程只用工具链自己的库目录。
     env[@"LD_LIBRARY_PATH"] = [libs componentsJoinedByString:@":"];
     // 注意：不能无条件追加空串。componentsJoinedByString 会在末尾留下一个
     // ':'，而 dyld 把空段当作「当前目录」——子进程会先到工作目录里找 libz 之类
     // 的同名库，链接期偶发加载到错误产物。
-    if (existingDYLD.length) {
-        env[@"DYLD_LIBRARY_PATH"] = [[libs arrayByAddingObject:existingDYLD] componentsJoinedByString:@":"];
-    } else {
-        env[@"DYLD_LIBRARY_PATH"] = [libs componentsJoinedByString:@":"];
-    }
+    env[@"DYLD_LIBRARY_PATH"] = [libs componentsJoinedByString:@":"];
     // perl 从哪来：theos-root 里有一份，Procursus 的 ios-tools 里也常有一份。
     // 之前 PERL5LIB 只指 theos-root —— 若实际用的是 ios-tools/usr/bin/perl，
     // 它编进去的 @INC 是 /usr/lib/perl5（iOS 上不存在），logos.pl 找不到
@@ -641,8 +719,19 @@ static NSString *DXSelectSDK(NSArray<NSString *> *sdks, NSString *requested) {
     // 不传就会 fall back 到不存在的 /bin/sh，第一条 recipe 就 not found。
     if (shell.length) env[@"SHELL"] = shell;
     // HOME / TMPDIR：perl（FindBin、File::Temp）与 dpkg-deb 都需要可写的临时目录；
-    // 进程继承的 HOME 是 App 容器，正常；TMPDIR 缺失时补上。
-    if (![env[@"TMPDIR"] length]) env[@"TMPDIR"] = NSTemporaryDirectory() ?: @"/tmp";
+    // 进程继承的 HOME 是 App 容器，正常。iOS 上没有 /tmp，NSTemporaryDirectory
+    // 偶尔返回空串（受限容器），此时退到 Documents/tmp 并把它建出来。
+    if (![env[@"TMPDIR"] length]) {
+        NSString *tmp = NSTemporaryDirectory();
+        if (!tmp.length) {
+            NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            tmp = [documents stringByAppendingPathComponent:@"tmp"];
+        }
+        if (tmp.length) {
+            [NSFileManager.defaultManager createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
+            env[@"TMPDIR"] = tmp;
+        }
+    }
     return env;
 }
 
@@ -834,6 +923,8 @@ static BOOL DXCopyProject(NSString *source, NSString *destination, NSError **err
         }
         NSString *theos = DXTheosRoot(toolchain);
         NSArray<NSString *> *sdks = DXSDKDirectories(toolchain, theos);
+        // 工具链体检放在最前面：后面 make 的每一条 recipe 失败都可能是这里缺一件。
+        DXToolchainPreflight(toolchain, log);
         // [T-build-env-audit] Parent-process audit goes into build.log, not the
         // console: when a spawn is refused, the first question is always "what
         // uid/entitlement is the parent running with, and does that toolchain
