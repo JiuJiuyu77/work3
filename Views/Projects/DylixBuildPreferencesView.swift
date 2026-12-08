@@ -289,16 +289,33 @@ struct DylixBuildPreferencesView: View {
 
     @State private var pendingPicker: PickerKind?
 
-    /// Choices mirror StudioBuildPreferences.editSDKSetting / editCxxStandard.
-    /// Deployment targets are capped at the selected SDK (original rule).
+    /// [T-ai-sdk-list] SDK 选项来自工具链里真实存在的 iPhoneOS*.sdk，不再写死。
+    private static func toolchainSDKs() -> [String] {
+        let fm = FileManager.default
+        let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first
+        var roots = [Bundle.main.bundlePath + "/Toolchain"]
+        if let documents { roots.append(documents.path + "/Dylix/Toolchain") }
+        var found = Set<String>()
+        for root in roots {
+            for rel in ["theos-full/sdks", "sdks"] {
+                let dir = root + "/" + rel
+                let names = (try? fm.contentsOfDirectory(atPath: dir)) ?? []
+                for name in names where name.hasPrefix("iPhoneOS") && name.hasSuffix(".sdk") {
+                    let v = name.replacingOccurrences(of: "iPhoneOS", with: "")
+                        .replacingOccurrences(of: ".sdk", with: "")
+                    if !v.isEmpty { found.insert(v) }
+                }
+            }
+        }
+        return found.sorted { $0.compare($1, options: .numeric) == .orderedAscending }
+    }
+
     private func pickerChoices(for kind: PickerKind) -> [(label: String, value: String?)] {
         switch kind {
         case .sdk:
             var rows: [(String, String?)] = []
             if project != nil { rows.append(("跟随全局", nil)) }
-            rows.append(("iOS 16.5", "16.5"))
-            rows.append(("iOS 17.0", "17.0"))
-            rows.append(("iOS 26.5", "26.5"))
+            for v in Self.toolchainSDKs() { rows.append(("iOS \(v)", v)) }
             return rows
         case .deployment:
             var rows: [(String, String?)] = []
