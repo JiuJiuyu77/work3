@@ -60,11 +60,16 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
-      - name: 静态检查（脚本语法 / plist）
+      - name: 静态检查（构建脚本语法 / plist）
         run: |
           set -euo pipefail
-          while IFS= read -r f; do bash -n "$f"; done < <(git ls-files '*sh')
-          python3 -c "import ast,sys; [ast.parse(open(f, encoding='utf-8').read(), f) for f in sys.argv[1:]]" $(git ls-files '*py')
+          # 只校验构建链自己的脚本。Vendor/（iSH 上游）与 AOJITRestore/restore.sh
+          # 属于设备侧、跑在 bash 5 上；runner 的 /bin/bash 是 3.2，拿它去 parse
+          # 别人家的脚本只会把门禁变成噪声（restore.sh 的空 case 分支就过不了）。
+          while IFS= read -r f; do bash -n "$f"; done < <(git ls-files 'scripts/*.sh')
+          while IFS= read -r f; do
+            python3 -c "import ast,sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1])" "$f"
+          done < <(git ls-files 'scripts/*.py')
           plutil -lint Info.plist Dylix.entitlements
 
       # 缓存键带上脚本哈希：工具链装配脚本一改，旧 tar 里的布局/权限就不该再复用。
