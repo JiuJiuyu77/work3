@@ -10,20 +10,22 @@
 
 static NSError *SDKError(NSString *message){return [NSError errorWithDomain:@"TweakForgeSDK" code:4 userInfo:@{NSLocalizedDescriptionKey:message}];}
 
-// [T-ai-sdk-list] sdkVersion 的合法集合 = 工具链里真实存在的 SDK + 旧内置 zip 的两个 ID。
+// [T-ai-sdk-list] sdkVersion 的合法集合 = 工具链里真实存在的 SDK。
 // 工具链换成 16.5/17.0/26.5 之后，硬编码 16.4/26.0 会把模型按提示词选的 17.0 判成非法。
 static BOOL TCIsKnownSDK(NSString *version){
     if(![version isKindOfClass:NSString.class]||!version.length)return NO;
-    if([@[@"16.4",@"26.0"] containsObject:version])return YES;   // 旧内置 zip 的两个 ID
-    return [DylixAvailableSDKVersions() containsObject:version];
+    return [TMCAvailableSDKChoices() containsObject:version];
 }
 static NSString *TCSDKChoices(void){
     return [TMCAvailableSDKChoices() componentsJoinedByString:@"/"];
 }
 NSArray<NSString *> *TMCAvailableSDKChoices(void){
-    NSMutableOrderedSet<NSString *> *all=[NSMutableOrderedSet orderedSetWithArray:DylixAvailableSDKVersions()];
-    [all addObject:@"16.4"];[all addObject:@"26.0"];
-    return [all array];
+    NSArray<NSString *> *real = DylixAvailableSDKVersions();
+    // work3 只认工具链里的真 SDK（没有进程内 16.4/26.0 的 SDK.zip），
+    // 所以工具链有 SDK 时就不要把这两个旧 ID 混进模型的可选列表——
+    // 否则模型选了 16.4，校验通过、引擎却回退到 16.5，行为与预期不符。
+    if (real.count) return real;
+    return @[@"16.4", @"26.0"];   // 工具链缺失时的兜底，仅用于提示
 }
 NSDictionary *TMCSDKBuildSettings(NSDictionary *config,NSUserDefaults *defaults,NSError **error){
  // 默认取工具链里最低的那个 SDK（原来是 16.4，工具链换代后已不存在）。
