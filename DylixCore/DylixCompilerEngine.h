@@ -22,6 +22,12 @@ FOUNDATION_EXPORT BOOL TMCBuildIsRunning(void);
 FOUNDATION_EXPORT NSDictionary *DylixCompilerProjectConfig(NSString *root);
 FOUNDATION_EXPORT NSArray<NSString *> *DylixCompilerSourcePaths(NSString *root);
 
+// [T-ai-sdk-list] 内置工具链里实际存在的 iPhoneOS SDK 版本，升序，例如
+// @[@"16.5",@"17.0",@"26.5"]。AI 的可用 SDK 列表和 sdkVersion 校验都从这里取：
+// 工具链换代（16.4/26.0 → 16.5/17.0/26.5）后旧白名单会把新版本判为非法，
+// 模型按提示词选 17.0 会被自己人拒掉。没有工具链时返回空数组。
+FOUNDATION_EXPORT NSArray<NSString *> *DylixAvailableSDKVersions(void);
+
 @interface DylixCompilerEngine : NSObject
 
 // Inputs (mirror the old CompilerController properties of the same names).
