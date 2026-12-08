@@ -74,6 +74,7 @@ Theos 在 iOS 上不走 `xcrun`：`makefiles/platform/Darwin.mk` 在没有 `xcod
 | D12 | 版本号只在 `package_app.py` 一处出现，`tag` 与包内版本无关联 | `v1.0.1` 可能发出 `1.0.0` 的包，TrollStore 永远显示错版本 | 新增「计算版本号」步骤（tag → 去 `v`，否则 `1.0.0`），写 `GITHUB_ENV`+`GITHUB_OUTPUT`；release 任务用 `check_release_tag.py` 比对 tag 与包内 `CFBundleShortVersionString` |
 | D13 | release 任务只下载 IPA，却要执行仓库里的校验脚本 | 首次发版必红（`can't open file scripts/work3/...`） | release 任务补 `actions/checkout` |
 | D14 | `audit_toolchain.py` 的 `expand()` 只认 `@loader_path/` 前缀 | Procursus 库里写成 `@loader_path`（无斜杠）的 rpath 全部失效，45 条假警告淹没真问题 | 支持精确 `@loader_path` / `@executable_path` |
+| D15 | `posix_spawn` 不重置信号处置与掩码 | App 常把 `SIGPIPE` 设 `SIG_IGN`，子进程 exec 后继承该处置：消费者提前关管道时 `clang` 往破管道写而不死，产物可能残缺；线程掩码里的 `SIGCHLD` 也会带进子进程 | 增加 `POSIX_SPAWN_SETSIGDEF`（HUP/INT/QUIT/PIPE/TERM/CHLD/ALRM/USR1/USR2 恢复默认）与 `POSIX_SPAWN_SETSIGMASK`（清空掩码） |
 
 新增/改写的门禁（`build.yml`）：`静态检查`（全部 `*sh` 过 `bash -n`、全部 `*py` 过 `ast.parse`、`plutil -lint`）、`工具链自检（静态）`、`放入工具链后二次审计（--label in-app）`、`核验`（成品 IPA 校验 + 必需条目 + 签名 CMS）、`上传审计结果`（audit/verify/xcodebuild 日志，14 天）。
 
@@ -110,16 +111,41 @@ summary: 0 problem(s), 7 warning(s)
 
 ---
 
-## 四、残余风险与建议
+## 四、沙盒 / JIT / 子进程签名
 
-- **R1 设备端最终验证仍要真机**：本次审计在 Linux 上完成，无 Xcode/Foundation 头，`DylixCompilerEngine.m` 的改动只能静态检查（`{}` 191/191 配平、泛型与格式符人工复核），真实编译结果以首次 CI 为准。若首编失败，先看 `DXToolchainPreflight` 段。
+**非沙盒：是，靠私有 entitlement 声明，且只有在 CoreTrust 签名被信任时才生效。**
+
+`Dylix.entitlements` 里有 `com.apple.private.security.no-sandbox`、`platform-application`、`run-unsigned-code`、`get-task-allow`、`com.apple.private.amfi.can-allow-non-platform`、`can-execute-cdhash`，以及 `com.apple.security.exception.files.absolute-path.read-write = "/"`（整盘读写，iSH 与工具链都需要）。这套私有 entitlement 在 iOS 上要先通过签名信任检查：只有 TrollStore（CoreTrust / `TSPreAppliedExploitType=2`）安装的包才被认，普通侧载（免费证书 / 企业证书）会因 entitlement 不被授权而在启动时被杀，日志里是 `Code Signing Error` 或直接无声退出。
+
+**JIT：声明是全的，缺哪一条 iSH 就只能跑解释器。**
+
+- `dynamic-codesigning`（iOS 上的正式名）→ 允许 `mprotect(PROT_EXEC)` 映射匿名内存；
+- `com.apple.security.cs.allow-jit` + `com.apple.private.cs.allow-jit`（macOS 拼法与私有拼法各一份）；
+- `com.apple.security.cs.allow-unsigned-executable-memory`；
+- `get-task-allow` 让 ldid 置上 `CS_GET_TASK_ALLOW`，amfid 才会放行 `dynamic-codesigning`。
+
+所以这条链是完整的：`no-sandbox`（能 exec）→ `platform`（不受容器限制）→ `dynamic-codesigning` + `CS_DEBUGGED`（JIT 可映射）。
+
+**子进程签名：顺序与覆盖都正确，而且 CI 有门禁。**
+
+`package_app.py` 的顺序是：`strip_macho_signatures.py` 清掉旧签名 → 对**整包每一个** `MH_EXECUTE`/`MH_DYLIB`/`MH_BUNDLE` 执行 `ldid -S Dylix.entitlements` → 再 `ct_bypass` 换成 CoreTrust CMS。顺序不能反：ldid 重签会把 `ct_bypass` 的 CMS 覆盖成普通 ad-hoc，TrollStore 装完启动即退（build-21 就是这么坏的）。
+
+`verify_app.py --require-cms` 会遍历整包（含 `Toolchain/`）所有可签名 Mach-O，逐个检查 SuperBlob 里有没有 `0x10000`（CMS）槽位，打印 `mach-o: N signable, N signed, N with CMS bypass`，缺一个就 `::error::`。所以"子进程有没有签对"不是靠人工判断，而是每次构建都验。
+
+脚本（`*.sh`/`*.pl`）不签名也不需要：exec 脚本时内核只校验解释器（`helpers/bash`、`perl`）的签名。
+
+---
+
+## 五、残余风险与建议
+
+- **R1 设备端最终验证仍要真机**：本次审计在 Linux 上完成，无 Xcode/Foundation 头，`DylixCompilerEngine.m` 的改动只能静态检查（`{}` 去注释后 190/190 配平、括号 531/531、方括号 569/569、泛型与格式符人工复核），真实编译结果以首次 CI 为准。若首编失败，先看 `DXToolchainPreflight` 段。
 - **R2 `make package` 的 deb 属主仍取决于 EUID**：建议后续统一走引擎的 `DebPackage.m`；若必须用 Theos 打包，可在 `deb.mk` 之外设 `FAKEROOT=`，或给 `fakeroot.sh` 打 `persistence=${TMPDIR:-/tmp}` 的小补丁（当前未做，避免改动上游 Theos 文件）。
 - **R3 `defat()` 对 `lipo` 失败的文件直接 `unlink`**：这是潜在的数据丢失风险（剪掉 fat 架构失败就删文件），本次未改，建议下轮改为"保留并报警"。
 - **R4 `Dylix.xcscheme` 的 `BuildableName` 写 `Dylix.app`，而 pbxproj 里 `PRODUCT_NAME = Workbench`**：CI 用 `-scheme Dylix` 产物仍是 `Workbench.app`（run 30 已验证），当前无影响，但改产物名时会踩到。
 
 ---
 
-## 五、复现命令
+## 六、复现命令
 
 ```bash
 # 工具链静态审计（CI 同款门禁）

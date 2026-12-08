@@ -268,6 +268,31 @@ static int DXRunProcess(NSString *executable,
 #ifdef POSIX_SPAWN_SETPGROUP
     if (posix_spawnattr_setpgroup(&attributes, 0) == 0) { spawnFlags |= POSIX_SPAWN_SETPGROUP; ownProcessGroup = YES; }
 #endif
+    // 信号处置与掩码：exec 会继承父进程「被忽略」的信号和当前线程的信号掩码。
+    // App 为了不被管道/Socket 打断，常把 SIGPIPE 设成 SIG_IGN；子进程继承后，
+    // `head`/`grep -q` 这类提前退出的消费者一关管道，clang 照样往破管道里写、
+    // 返回成功，产物就悄悄是残缺的。掩码同理会把 SIGCHLD/SIGALRM 带进子进程。
+    // 这里统一恢复默认处置 + 清空掩码，让工具链看到和裸终端一样的环境。
+#ifdef POSIX_SPAWN_SETSIGDEF
+    sigset_t defaultSignals;
+    sigemptyset(&defaultSignals);
+    // 这里是 .m（C 语言编译单元），不能用 C++ 的 range-for + initializer_list。
+    int defaultSignalNumbers[] = {SIGHUP, SIGINT, SIGQUIT, SIGPIPE,
+                                  SIGTERM, SIGCHLD, SIGALRM, SIGUSR1, SIGUSR2};
+    for (size_t s = 0; s < sizeof(defaultSignalNumbers) / sizeof(int); s++) {
+        sigaddset(&defaultSignals, defaultSignalNumbers[s]);
+    }
+    if (posix_spawnattr_setsigdefault(&attributes, &defaultSignals) == 0) {
+        spawnFlags |= POSIX_SPAWN_SETSIGDEF;
+    }
+#endif
+#ifdef POSIX_SPAWN_SETSIGMASK
+    sigset_t emptyMask;
+    sigemptyset(&emptyMask);
+    if (posix_spawnattr_setsigmask(&attributes, &emptyMask) == 0) {
+        spawnFlags |= POSIX_SPAWN_SETSIGMASK;
+    }
+#endif
     posix_spawnattr_setflags(&attributes, spawnFlags);
 
     pid_t pid = 0;
