@@ -492,6 +492,29 @@ static NSArray<NSString *> *DXSDKDirectories(NSString *toolchain, NSString *theo
     return out;
 }
 
+/// [T-ai-sdk-list] 见头文件：AI 的 SDK 白名单不该硬编码。
+/// 与引擎内部走同一套「工具链根目录」判定（bundle 优先、其次 Documents 两份）。
+static double DXSDKVersionScore(NSString *path);   // 定义在后面，先声明
+
+NSArray<NSString *> *DylixAvailableSDKVersions(void) {
+    NSString *toolchain = DXExistingToolchainRoot();
+    if (!toolchain.length) return @[];
+    NSString *theos = DXTheosRoot(toolchain);
+    NSMutableSet<NSString *> *versions = [NSMutableSet set];
+    for (NSString *path in DXSDKDirectories(toolchain, theos)) {
+        NSString *v = [[path.lastPathComponent stringByReplacingOccurrencesOfString:@"iPhoneOS" withString:@""]
+                       stringByReplacingOccurrencesOfString:@".sdk" withString:@""];
+        if (v.length) [versions addObject:v];
+    }
+    return [versions.allObjects sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        double sa = DXSDKVersionScore([NSString stringWithFormat:@"iPhoneOS%@.sdk", a]);
+        double sb = DXSDKVersionScore([NSString stringWithFormat:@"iPhoneOS%@.sdk", b]);
+        if (sa < sb) return NSOrderedAscending;
+        if (sa > sb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+}
+
 static double DXSDKVersionScore(NSString *path) {
     NSString *name = path.lastPathComponent;
     NSString *v = [name stringByReplacingOccurrencesOfString:@"iPhoneOS" withString:@""];

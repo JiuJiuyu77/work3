@@ -1,4 +1,5 @@
 #import "SDKResources.h"
+#import "DylixCompilerEngine.h"
 #import "ArchiveImport.h"
 // DXResourceStore.h lives in DylixAI/ObjC/Resources/DXResourceStore.h/.m
 // (copied verbatim from the original tree 2026-11-11, G-4); it must be
@@ -8,10 +9,28 @@
 #import <CommonCrypto/CommonDigest.h>
 
 static NSError *SDKError(NSString *message){return [NSError errorWithDomain:@"TweakForgeSDK" code:4 userInfo:@{NSLocalizedDescriptionKey:message}];}
+
+// [T-ai-sdk-list] sdkVersion 的合法集合 = 工具链里真实存在的 SDK + 旧内置 zip 的两个 ID。
+// 工具链换成 16.5/17.0/26.5 之后，硬编码 16.4/26.0 会把模型按提示词选的 17.0 判成非法。
+static BOOL TCIsKnownSDK(NSString *version){
+    if(![version isKindOfClass:NSString.class]||!version.length)return NO;
+    if([@[@"16.4",@"26.0"] containsObject:version])return YES;   // 旧内置 zip 的两个 ID
+    return [DylixAvailableSDKVersions() containsObject:version];
+}
+static NSString *TCSDKChoices(void){
+    return [TMCAvailableSDKChoices() componentsJoinedByString:@"/"];
+}
+NSArray<NSString *> *TMCAvailableSDKChoices(void){
+    NSMutableOrderedSet<NSString *> *all=[NSMutableOrderedSet orderedSetWithArray:DylixAvailableSDKVersions()];
+    [all addObject:@"16.4"];[all addObject:@"26.0"];
+    return [all array];
+}
 NSDictionary *TMCSDKBuildSettings(NSDictionary *config,NSUserDefaults *defaults,NSError **error){
- id sdk=config[@"sdkVersion"]?:[defaults objectForKey:@"StudioSDKVersion"]?:@"16.4";
+ // 默认取工具链里最低的那个 SDK（原来是 16.4，工具链换代后已不存在）。
+ NSString *fallbackSDK=DylixAvailableSDKVersions().firstObject?:@"16.4";
+ id sdk=config[@"sdkVersion"]?:[defaults objectForKey:@"StudioSDKVersion"]?:fallbackSDK;
  id minimum=config[@"deploymentTarget"]?:[defaults objectForKey:@"StudioDeploymentTarget"]?:@"15.0";
- if(![sdk isKindOfClass:NSString.class]||![@[@"16.4",@"26.0"] containsObject:sdk]){if(error)*error=SDKError(@"SDK 请选择 iOS 16.4 或 26.0");return nil;}
+ if(!TCIsKnownSDK(sdk)){if(error)*error=SDKError([NSString stringWithFormat:@"SDK 请选择 %@",TCSDKChoices()]);return nil;}
  NSRegularExpression *versionPattern=[NSRegularExpression regularExpressionWithPattern:@"^[0-9]{1,2}\\.[0-9]{1,2}(?:\\.[0-9]{1,2})?$" options:0 error:nil];
  if(![minimum isKindOfClass:NSString.class]||![versionPattern firstMatchInString:minimum options:0 range:NSMakeRange(0,[minimum length])]){if(error)*error=SDKError(@"最低系统版本格式如 15.0、16.4 或 26.0");return nil;}
  if([minimum compare:@"15.0" options:NSNumericSearch]==NSOrderedAscending||[minimum compare:sdk options:NSNumericSearch]==NSOrderedDescending){if(error)*error=SDKError([NSString stringWithFormat:@"最低系统版本应在 15.0 到 %@ 之间；这是当前内嵌工具链支持范围。",sdk]);return nil;}

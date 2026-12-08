@@ -57,6 +57,42 @@ static NSData *TFReadTimed(int fd, pid_t pid, int timeoutSeconds) {
     return out;
 }
 
+// [T-ai-toolchain-env] AI 侧（binary_inspect → llvm-mc / otool）原来直接继承
+// App 的 environ：没有 DYLD_LIBRARY_PATH，工具链里的 llvm-mc 一旦依赖
+// libLLVM-16.dylib 就会在 dyld 阶段失败，而编译链路（引擎）是带库路径的。
+// 这里按引擎同样的规则拼一份环境，让「AI 调工具链」和「编译调工具链」一致。
+static char **TFEnvironmentForToolchain(NSString *toolchain, NSUInteger *countOut) {
+    NSMutableDictionary<NSString *, NSString *> *env = [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
+    NSMutableArray<NSString *> *libs = [NSMutableArray array];
+    for (NSString *rel in @[@"theos-root/usr/lib", @"theos-root/usr/lib/llvm-16/lib",
+                            @"ollvm/lib", @"ios-tools/usr/lib", @"swift-toolchain/usr/lib/swift"]) {
+        NSString *path = [toolchain stringByAppendingPathComponent:rel];
+        BOOL isDir = NO;
+        if ([[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && isDir) [libs addObject:path];
+    }
+    if (libs.count) {
+        NSString *joined = [libs componentsJoinedByString:@":"];
+        env[@"LD_LIBRARY_PATH"] = joined;
+        env[@"DYLD_LIBRARY_PATH"] = joined;
+    }
+    env[@"TMPDIR"] = env[@"TMPDIR"] ?: (NSTemporaryDirectory() ?: @"/tmp");
+    char **envp = calloc(env.count + 1, sizeof(char *));
+    NSUInteger i = 0;
+    for (NSString *key in env) {
+        NSString *pair = [NSString stringWithFormat:@"%@=%@", key, env[key]];
+        envp[i++] = strdup(pair.UTF8String ?: "");
+    }
+    envp[i] = NULL;
+    if (countOut) *countOut = i;
+    return envp;
+}
+
+static void TFFreeEnvironment(char **envp, NSUInteger count) {
+    if (!envp) return;
+    for (NSUInteger i = 0; i < count; i++) free(envp[i]);
+    free(envp);
+}
+
 static NSString *TFToolchainRoot(void){
  NSMutableArray<NSString *> *candidates=[NSMutableArray arrayWithObject:[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Toolchain"]];
  NSString *docs=NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,NSUserDomainMask,YES).firstObject;
@@ -90,7 +126,9 @@ static NSArray<NSString *> *TFLLVMMCDisassemble(NSData *bytes,NSError **error){
  if(posix_spawnattr_setpgroup(&attr,0)==0)aflags|=POSIX_SPAWN_SETPGROUP;
 #endif
  posix_spawnattr_setflags(&attr,aflags);
- extern char **environ;pid_t pid=0;int spawnStatus=posix_spawn(&pid,mc.fileSystemRepresentation,&actions,&attr,argv,environ);
+ NSUInteger envCount=0;char **envp=TFEnvironmentForToolchain(tc,&envCount);
+ pid_t pid=0;int spawnStatus=posix_spawn(&pid,mc.fileSystemRepresentation,&actions,&attr,argv,envp);
+ TFFreeEnvironment(envp,envCount);
  posix_spawnattr_destroy(&attr);
  posix_spawn_file_actions_destroy(&actions);close(fds[1]);
  if(spawnStatus!=0){close(fds[0]);[[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];if(error)*error=[NSError errorWithDomain:@"Dylix.Tools" code:spawnStatus userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"无法启动 llvm-mc（%d）",spawnStatus]}];return nil;}
@@ -145,7 +183,9 @@ static NSArray<NSString *> *TFOToolInstructions(NSData *slice,uint64_t startAddr
  if(posix_spawnattr_setpgroup(&attr,0)==0)aflags|=POSIX_SPAWN_SETPGROUP;
 #endif
  posix_spawnattr_setflags(&attr,aflags);
- extern char **environ;pid_t pid=0;int spawnStatus=posix_spawn(&pid,otool.fileSystemRepresentation,&actions,&attr,argv,environ);
+ NSUInteger envCount=0;char **envp=TFEnvironmentForToolchain(TFToolchainRoot(),&envCount);
+ pid_t pid=0;int spawnStatus=posix_spawn(&pid,otool.fileSystemRepresentation,&actions,&attr,argv,envp);
+ TFFreeEnvironment(envp,envCount);
  posix_spawnattr_destroy(&attr);
  posix_spawn_file_actions_destroy(&actions);close(fds[1]);
  if(spawnStatus!=0){close(fds[0]);[[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];if(error)*error=[NSError errorWithDomain:@"Dylix.Tools" code:spawnStatus userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"无法启动 otool（%d）",spawnStatus]}];return nil;}
